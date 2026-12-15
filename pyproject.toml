@@ -1,0 +1,17 @@
+[project]
+name = "sales-agent-ifood"
+version = "0.1.0"
+description = "Agente de atendimento comercial em FastAPI + LangGraph para deploy na AWS"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic>=2.10",
+    "langgraph>=1.0",
+    "langgraph-checkpoint-postgres>=3.0",
+    "langchain-core>=1.0",
+    "langchain-google-genai>=4.0",
+    "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
+    "python-dotenv>=1.0",
+]
