@@ -67,30 +67,21 @@ class ChatRequest(BaseModel):
     texto: str
 
 async def atender(pool: AsyncConnectionPool, grafo, telefone: str, texto: str) -> str:   
-    parceiro = await buscar_parceiro(pool, telefone)
-    if not parceiro:
-        return 'Parceiro não encontrado'
-                
-    config = {"configurable": {"thread_id": f"parceiro-{parceiro['id']}", 
-        "contexto_message": montar_contexto(parceiro)},
-        "recursion_limit": 8}
-     
-    resultado = await grafo.ainvoke({"messages": [("user", texto)]},
-                config=config)
-     
-    return (resultado["messages"][-1].text or "").strip() or "Desculpe, não consegui responder agora"
-
-
-@app.post("/chat")
-async def chat(request: Request, body: ChatRequest, _: None = Depends(verificar_token)):
     
     try: 
-        resposta = await atender(
-            request.app.state.pool, request.app.state.grafo,
-            body.telefone, body.texto)
-            
-        return {"resposta": resposta}
+        parceiro = await buscar_parceiro(pool, telefone)
+        if not parceiro:
+            return 'Parceiro não encontrado'
+                    
+        config = {"configurable": {"thread_id": f"parceiro-{parceiro['id']}", 
+            "contexto_message": montar_contexto(parceiro)},
+            "recursion_limit": 8}
+
+        resultado = await grafo.ainvoke({"messages": [("user", texto)]},
+                    config=config)
         
+        return (resultado["messages"][-1].text or "").strip() or "Desculpe, não consegui responder agora"
+
     except (asyncio.TimeoutError, ModelTimeoutError):
         raise HTTPException(504, 'Gateway Timeout')
         
@@ -103,3 +94,11 @@ async def chat(request: Request, body: ChatRequest, _: None = Depends(verificar_
         
     except HTTPException:
         raise
+
+@app.post("/chat")
+async def chat(request: Request, body: ChatRequest, _: None = Depends(verificar_token)):
+    resposta = await atender(
+        request.app.state.pool, request.app.state.grafo,
+        body.telefone, body.texto)
+            
+    return {"resposta": resposta}
