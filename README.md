@@ -24,6 +24,7 @@
 Este projeto resolve um problema real de **Engenharia de Software e IA Aplicada**: como tirar um agente conversacional de um script monolítico de notebook e transformá-lo em um **serviço web assíncrono, *stateless* em RAM, testável offline e pronto para rodar na nuvem**.
 
 * **Runtime 100% Assíncrono & Lifecycle Limpo:** execução `async/await` ponta a ponta (`FastAPI`, `psycopg_pool`, `ainvoke`). O `lifespan` abre o pool de conexões e compila o grafo **1 única vez** no boot; em formato `exec` no Docker (`CMD ["uvicorn", ...]`), o Uvicorn atua como PID 1 e fecha o pool no `finally` ao receber `SIGTERM`.
+* **Borda Segura & Resiliente:** autenticação `Bearer` (`POST /chat`) e assinatura HMAC `sha256` *fail-closed* (`POST /webhook/whatsapp`) comparadas com `hmac.compare_digest`, orçamento de timeout (`8s`, `2` retries → pior caso `28s < 30s` do Load Balancer), `recursion_limit: 8`, fallback para resposta vazia e semântica HTTP explícita (`429`, `503`, `504`).
 * **Memória Persistente fora da RAM:** histórico persistido no PostgreSQL via `AsyncPostgresSaver` com `thread_id = parceiro-{id}` e contexto injetado por chamada em `RunnableConfig`. As tabelas de checkpoint nascem em script avulso (`migrate.py`), nunca durante o startup da API.
 * **Desacoplamento & Testabilidade (DIP):** interface `ModeloDeChat(Protocol)` + `FakeLLM` (~50 ms offline via `LLM_PROVIDER=fake`) isolam o grafo do provedor Gemini para testes rápidos sem rede e sem custo de tokens.
 * **Container Hardening & Deploy na AWS:** imagem enxuta `python:3.12-slim` instalada via `uv`, processo rodando como usuário não-root (`appuser`), `PYTHONUNBUFFERED=1` para logs imediatos, `.dockerignore` barrando `.env` e execução na AWS EC2 (`t3.micro`) protegida por Security Group `/32`.
@@ -50,24 +51,31 @@ sequenceDiagram
     end
 
     rect rgba(16, 185, 129, 0.12)
-        Note over Client, DB: FASE 2 - Entrada e Validacao (POST /chat)
-        Client->>SG: POST /chat {telefone, texto}
+        Note over Client, DB: FASE 2 - Borda, Autenticacao e Validacao
+        Client->>SG: POST /chat (Bearer) ou POST /webhook/whatsapp (HMAC sha256)
         SG->>API: Libera trafego apenas na porta 8000 (/32)
-        API->>API: Valida payload JSON com ChatRequest(BaseModel)
-        API->>DB: buscar_parceiro - re.sub + len >= 10 + SELECT public.parceiros (%s)
-        DB-->>API: Registro do parceiro (ou None)
+        API->>API: Valida Bearer token ou X-Hub-Signature-256 (fail-closed + compare_digest)
+        alt Credencial ou assinatura invalida
+            API-->>Client: 401 Unauthorized
+        else Autenticado
+            API->>API: Valida payload JSON com ChatRequest(BaseModel)
+            API->>DB: buscar_parceiro - re.sub + len >= 10 + SELECT public.parceiros (%s)
+            DB-->>API: Registro do parceiro (ou None)
+        end
     end
 
     rect rgba(245, 158, 11, 0.12)
-        Note over API, LLM: FASE 3 - Orquestracao, Memoria e Resposta
+        Note over API, LLM: FASE 3 - Orquestracao, Timeout Budget e Resposta
         alt Parceiro nao encontrado
             API-->>Client: {"resposta": "Parceiro não encontrado"}
+        else Erro de infra, timeout ou rate limit (em /chat)
+            API-->>Client: 504 (Timeout) / 503 (DB/Pool) / 429 + Retry-After (Rate Limit)
         else Parceiro encontrado
-            API->>Graph: montar_contexto(parceiro) e grafo.ainvoke(..., config=RunnableConfig)
+            API->>Graph: montar_contexto(parceiro) e grafo.ainvoke(..., config com recursion_limit=8)
             Graph->>DB: aget_tuple(thread_id = parceiro-{id})
             DB-->>Graph: Historico persistido da thread
-            Graph->>LLM: await llm.ainvoke([SystemMessage + contexto_message, *messages])
-            LLM-->>Graph: AIMessage com resposta do turno
+            Graph->>LLM: await llm.ainvoke([SystemMessage + contexto_message, *messages]) (8s, 2 retries)
+            LLM-->>Graph: AIMessage com resposta do turno (ou fallback se vazia)
             Graph->>DB: aput() salva novo snapshot em public.checkpoints
             Graph-->>API: Estado atualizado
             API-->>Client: 200 OK {"resposta": "..."}
@@ -83,6 +91,8 @@ sequenceDiagram
 
 | Camada | Mecanismo Implementado | Proteção Garantida |
 | :--- | :--- | :--- |
+| **Autenticação na Borda (`app/api.py`)** | `Bearer` (`Depends(verificar_token)`) em `/chat` e HMAC `sha256` (`X-Hub-Signature-256`, *fail-closed* se segredo vazio) em `/webhook/whatsapp` com `hmac.compare_digest` | Bloqueia requisições não autorizadas com `401`, impede forjamento com segredo vazio e previne *timing attacks*. |
+| **Orçamento de Tempo & Semântica HTTP (`app/config.py`, `app/api.py`)** | `LLM_TIMEOUT_S=8` e `LLM_MAX_RETRIES=2` (pior caso `28s < 30s` do LB), `recursion_limit: 8` na raiz do `config`, fallback para resposta vazia e `504` / `503` / `429` (`Retry-After: 3`) em `/chat` | Evita trabalho fantasma após corte do Load Balancer, trava loops do agente e sinaliza erros corretamente para o cliente/gateway. |
 | **Contrato HTTP (`app/api.py`)** | `ChatRequest(BaseModel)` com `telefone: str` e `texto: str` | Rejeita payloads malformados com `422 Unprocessable Entity` antes de tocar no banco ou no modelo. |
 | **Acesso a Dados (`app/db.py`)** | `re.sub(r"\D", "", telefone)`, recusa `len < 10`, schema `public.parceiros` e query parametrizada `%s` | Impede SQL injection, evita dependência de `search_path` e bloqueia lixo antes de abrir conexão do pool. |
 | **Isolamento de Sessão (`app/api.py`, `app/agent.py`)** | `thread_id = f"parceiro-{parceiro['id']}"` canônico + `contexto_message` via `RunnableConfig` | Evita colisão/duplicação de memória por máscara de telefone e mantém o grafo único sem *closures* por cliente. |
@@ -97,7 +107,8 @@ sequenceDiagram
 | Método | Rota | Descrição | Retorno Esperado |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/healthz` | Health check do serviço para validação de disponibilidade | `{"ok": true}` |
-| `POST` | `/chat` | Consulta parceiro, carrega histórico no Postgres e executa turno no LangGraph | `{"resposta": "..."}` |
+| `POST` | `/chat` | Autentica `Bearer`, consulta parceiro, carrega histórico e executa turno (`429`/`503`/`504` tratados) | `{"resposta": "..."}` |
+| `POST` | `/webhook/whatsapp` | Valida assinatura HMAC `X-Hub-Signature-256` e encaminha evento para o agente (`401` se inválida) | `{"resposta": "..."}` |
 
 ```text
 aws_deploy/
@@ -107,7 +118,7 @@ aws_deploy/
 │   ├── db.py            # AsyncConnectionPool e consulta parametrizada em public.parceiros
 │   ├── llm.py           # Contrato ModeloDeChat (Protocol), FakeLLM e adaptador Gemini
 │   ├── agent.py         # montar_contexto() e compilação única do grafo LangGraph
-│   └── api.py           # lifespan, GET /healthz, ChatRequest e POST /chat
+│   └── api.py           # lifespan, auth Bearer/HMAC, GET /healthz, POST /chat e POST /webhook/whatsapp
 ├── Dockerfile           # python:3.12-slim + uv + cache de camadas + appuser + Uvicorn PID 1
 ├── .dockerignore        # Bloqueia .env, .venv e artefatos locais do build
 ├── .env.example         # Contrato de variáveis de ambiente
@@ -132,6 +143,7 @@ cp .env.example .env
 
 Pontos de atenção no `.env`:
 * **Supabase Pooler:** preencha `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, `DB_NAME` e `SUPABASE_ID` (`SEU_PROJETO_REF`).
+* **Autenticação na borda:** defina `CHAT_TOKEN` (para o header `Authorization: Bearer` de `/chat`) e `WHATSAPP_APP_SECRET` (para a assinatura `X-Hub-Signature-256` de `/webhook/whatsapp`).
 * **Modo offline sem custo:** use `LLM_PROVIDER=fake` para validar o pipeline com `FakeLLM` (~50 ms). Troque para `gemini` quando quiser usar `GOOGLE_API_KEY`.
 
 ### 2. Criar as tabelas do checkpointer (1 única vez)
@@ -156,6 +168,7 @@ docker run --rm --env-file .env -p 8000:8000 sales-agent-ifood
 ```bash
 curl http://localhost:8000/healthz
 curl -X POST http://localhost:8000/chat \
+  -H "Authorization: Bearer <CHAT_TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{"telefone": "5511900000001", "texto": "Oi, qual o status do meu cadastro?"}'
 ```
@@ -189,6 +202,7 @@ sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -
 ```bash
 curl http://<IP_PUBLICO_EC2>:8000/healthz
 curl -X POST http://<IP_PUBLICO_EC2>:8000/chat \
+  -H "Authorization: Bearer <CHAT_TOKEN>" \
   -H "Content-Type: application/json" \
   -d '{"telefone": "5511900000001", "texto": "Oi"}'
 ```
@@ -200,7 +214,7 @@ curl -X POST http://<IP_PUBLICO_EC2>:8000/chat \
 ## 🗺️ Roadmap
 
 - [x] **Estágio 1 — Fundação & Deploy Inicial:** Event Loop livre, `lifespan`, grafo compilado 1x + `RunnableConfig`, `Protocol`/`FakeLLM`, Docker não-root e EC2 na AWS.
-- [ ] **Estágio 2 — Escala Horizontal & Borda:** múltiplas réplicas *stateless* atrás de Load Balancer, orçamento de timeout abaixo do LB, semântica HTTP (`429`/`503`/`504`) e assinatura HMAC/JWT.
+- [x] **Estágio 2 — Escala Horizontal & Borda:** autenticação `Bearer`/HMAC *fail-closed* com `hmac.compare_digest`, orçamento de timeout (`8s`, `2` retries → `28s < 30s`), `recursion_limit: 8`, fallback de resposta vazia e semântica HTTP (`429`/`503`/`504`) em `/chat`.
 - [ ] **Estágio 3 — Dados, Pooler & Segurança:** dimensionamento de pool + Transaction Pooler, anti-IDOR determinístico nas tools, `ON CONFLICT` idempotente e SQL exato × RAG.
 - [ ] **Estágio 4 — Filas, Debounce & Concorrência:** webhook desacoplado, lock distribuído com TTL + `owner_id`, debounce seguro (`WHERE id = ANY(%s)`), `ProcessPoolExecutor` e KEDA.
 - [ ] **Estágio 5 — AI Gateway & Governança:** `trim_messages` com `start_on="human"`, roteamento híbrido + HITL, FinOps 80/20 + Circuit Breaker, OpenTelemetry + LGPD e Evals no CI.
