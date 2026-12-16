@@ -1,168 +1,183 @@
-# Sales Agent — Arquitetura Agêntica em Produção na AWS
+<div align="center">
 
-![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white)
-![FastAPI](https://img.shields.io/badge/FastAPI-Async-009688?style=flat-square&logo=fastapi&logoColor=white)
-![LangGraph](https://img.shields.io/badge/LangGraph-Stateful_Agent-1C3C3C?style=flat-square)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Supabase-4169E1?style=flat-square&logo=postgresql&logoColor=white)
-![Gemini](https://img.shields.io/badge/LLM-Gemini_2.5_Flash-4285F4?style=flat-square&logo=google&logoColor=white)
-![Docker](https://img.shields.io/badge/Docker-Non--Root-2496ED?style=flat-square&logo=docker&logoColor=white)
-![AWS EC2](https://img.shields.io/badge/AWS-EC2_t3.micro-FF9900?style=flat-square&logo=amazonaws&logoColor=white)
+# 🤖 Sales Agent — Agente Comercial Assíncrono na AWS
 
-## Visão Geral
+**API assíncrona em FastAPI + LangGraph com memória persistente em PostgreSQL (Supabase), adaptador de LLM testável (`Protocol` + `FakeLLM`) e deploy em container Docker não-root na AWS EC2.**
 
-API assíncrona de atendimento comercial agêntico construída com **FastAPI**, **LangGraph**, **PostgreSQL (Supabase)** e **Gemini 2.5 Flash**, empacotada em container **Docker** e executando na **AWS EC2**.
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![uv](https://img.shields.io/badge/uv-Package_Manager-DE5FE9?style=for-the-badge&logo=astral&logoColor=white)](https://docs.astral.sh/uv/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-Async-009688?style=for-the-badge&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![LangGraph](https://img.shields.io/badge/LangGraph-Stateful_Agent-1C3C3C?style=for-the-badge)](https://langchain-ai.github.io/langgraph/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Supabase-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Gemini 2.5 Flash](https://img.shields.io/badge/LLM-Gemini_2.5_Flash-4285F4?style=for-the-badge&logo=google&logoColor=white)](https://ai.google.dev/)
+[![Docker](https://img.shields.io/badge/Docker-Non--Root-2496ED?style=for-the-badge&logo=docker&logoColor=white)](https://www.docker.com/)
+[![AWS EC2](https://img.shields.io/badge/AWS-EC2_t3.micro-FF9900?style=for-the-badge&logo=amazonaws&logoColor=white)](https://aws.amazon.com/ec2/)
 
-O projeto nasceu da evolução de um protótipo de notebook para um serviço web desacoplado, com memória persistente por parceiro em banco relacional, isolamento de dependências externas via contrato (`Protocol`) e ciclo de vida gerenciado no startup/shutdown.
+[Visão Geral](#-visão-geral) • [Fluxo End-to-End](#-fluxo-de-execução-end-to-end) • [Segurança & Guardrails](#-segurança--guardrails-by-design) • [Endpoints](#-endpoints--estrutura-do-projeto) • [Como Rodar](#-como-rodar) • [Deploy AWS](#-deploy-na-aws-ec2--docker) • [Roadmap](#-roadmap)
+
+</div>
 
 ---
 
-## Arquitetura
+## 🎯 Visão Geral
+
+Este projeto resolve um problema real de **Engenharia de Software e IA Aplicada**: como tirar um agente conversacional de um script monolítico de notebook e transformá-lo em um **serviço web assíncrono, *stateless* em RAM, testável offline e pronto para rodar na nuvem**.
+
+* **Runtime 100% Assíncrono & Lifecycle Limpo:** execução `async/await` ponta a ponta (`FastAPI`, `psycopg_pool`, `ainvoke`). O `lifespan` abre o pool de conexões e compila o grafo **1 única vez** no boot; em formato `exec` no Docker (`CMD ["uvicorn", ...]`), o Uvicorn atua como PID 1 e fecha o pool no `finally` ao receber `SIGTERM`.
+* **Memória Persistente fora da RAM:** histórico persistido no PostgreSQL via `AsyncPostgresSaver` com `thread_id = parceiro-{id}` e contexto injetado por chamada em `RunnableConfig`. As tabelas de checkpoint nascem em script avulso (`migrate.py`), nunca durante o startup da API.
+* **Desacoplamento & Testabilidade (DIP):** interface `ModeloDeChat(Protocol)` + `FakeLLM` (~50 ms offline via `LLM_PROVIDER=fake`) isolam o grafo do provedor Gemini para testes rápidos sem rede e sem custo de tokens.
+* **Container Hardening & Deploy na AWS:** imagem enxuta `python:3.12-slim` instalada via `uv`, processo rodando como usuário não-root (`appuser`), `PYTHONUNBUFFERED=1` para logs imediatos, `.dockerignore` barrando `.env` e execução na AWS EC2 (`t3.micro`) protegida por Security Group `/32`.
+
+---
+
+## 🔄 Fluxo de Execução End-to-End
 
 ```mermaid
-flowchart TD
-    Cliente["Cliente HTTP (curl / Webhook)"]
-    SG["AWS Security Group (Portas 22 e 8000 restritas /32)"]
-    EC2["AWS EC2 Ubuntu t3.micro (us-east-1)"]
-    Container["Container Docker (appuser nao-root)"]
-    API["FastAPI + Uvicorn (PID 1 / lifespan)"]
-    Grafo["LangGraph (compilado 1x + RunnableConfig)"]
-    DB["Supabase Postgres (public.parceiros + public.checkpoints)"]
-    LLM["LLM Adapter (Gemini 2.5 Flash ou FakeLLM)"]
+sequenceDiagram
+    autonumber
+    actor Client as Cliente HTTP (curl / Webhook)
+    participant SG as AWS Security Group (/32)
+    participant API as FastAPI + Uvicorn (PID 1)
+    participant DB as Supabase Postgres
+    participant Graph as LangGraph (StateGraph)
+    participant LLM as LLM Adapter (Gemini / FakeLLM)
 
-    Cliente --> SG --> EC2 --> Container --> API --> Grafo
-    API --> DB
-    Grafo --> DB
-    Grafo --> LLM
+    rect rgba(59, 130, 246, 0.12)
+        Note over API, DB: FASE 1 - Boot do Servidor (1x no lifespan)
+        API->>DB: await pool.open() - AsyncConnectionPool (prepare_threshold=None)
+        API->>Graph: criar_grafo(pool) compilado 1x com AsyncPostgresSaver(pool)
+        API-->>API: Guarda pool e grafo em app.state e expoe GET /healthz
+    end
+
+    rect rgba(16, 185, 129, 0.12)
+        Note over Client, DB: FASE 2 - Entrada e Validacao (POST /chat)
+        Client->>SG: POST /chat {telefone, texto}
+        SG->>API: Libera trafego apenas na porta 8000 (/32)
+        API->>API: Valida payload JSON com ChatRequest(BaseModel)
+        API->>DB: buscar_parceiro - re.sub + len >= 10 + SELECT public.parceiros (%s)
+        DB-->>API: Registro do parceiro (ou None)
+    end
+
+    rect rgba(245, 158, 11, 0.12)
+        Note over API, LLM: FASE 3 - Orquestracao, Memoria e Resposta
+        alt Parceiro nao encontrado
+            API-->>Client: {"resposta": "Parceiro não encontrado"}
+        else Parceiro encontrado
+            API->>Graph: montar_contexto(parceiro) e grafo.ainvoke(..., config=RunnableConfig)
+            Graph->>DB: aget_tuple(thread_id = parceiro-{id})
+            DB-->>Graph: Historico persistido da thread
+            Graph->>LLM: await llm.ainvoke([SystemMessage + contexto_message, *messages])
+            LLM-->>Graph: AIMessage com resposta do turno
+            Graph->>DB: aput() salva novo snapshot em public.checkpoints
+            Graph-->>API: Estado atualizado
+            API-->>Client: 200 OK {"resposta": "..."}
+        end
+    end
+
+    Note over API, DB: Shutdown limpo: ao receber SIGTERM no PID 1, lifespan executa await pool.close()
 ```
 
 ---
 
-## Decisões de Arquitetura
+## 🛡️ Segurança & Guardrails by Design
 
-| Pilar | Decisão | Por quê |
-|---|---|---|
-| **Event Loop livre** | `async/await` ponta a ponta (`psycopg_pool`, `ainvoke`, `FastAPI`) | Uma chamada síncrona trava a thread inteira do Uvicorn e impede o atendimento simultâneo de outras conversas. |
-| **Ciclo de vida & Shutdown** | `lifespan` + `CMD ["uvicorn", ...]` (exec form) | Abre o pool e compila o grafo **1 única vez** no boot; como PID 1, o Uvicorn recebe `SIGTERM` da AWS e executa `await pool.close()` no `finally`. |
-| **Stateless & `RunnableConfig`** | `thread_id = parceiro-{id}` e `contexto_message` por chamada | Grafo único reutilizado entre clientes, sem `closure` nem estado na RAM — sobrevive a restarts do container sem perder histórico. |
-| **Memória persistente** | `AsyncPostgresSaver` com migração isolada em `migrate.py` | Evita *race condition* e *schema drift* no startup das réplicas ao nunca chamar `setup()` em runtime. |
-| **Inversão de Dependência (DIP)** | `Protocol ModeloDeChat` + `FakeLLM` (~50 ms offline) | Permite testar todo o fluxo (`LLM_PROVIDER=fake`) sem rede, sem latência externa e com custo zero de tokens. |
-| **Segurança & Container** | SQL `%s`, `public.parceiros`, `USER appuser`, `.dockerignore`, `PYTHONUNBUFFERED=1` | Previne SQL injection, aplica menor privilégio no container, barra `.env` da imagem e garante logs imediatos no stdout. |
+| Camada | Mecanismo Implementado | Proteção Garantida |
+| :--- | :--- | :--- |
+| **Contrato HTTP (`app/api.py`)** | `ChatRequest(BaseModel)` com `telefone: str` e `texto: str` | Rejeita payloads malformados com `422 Unprocessable Entity` antes de tocar no banco ou no modelo. |
+| **Acesso a Dados (`app/db.py`)** | `re.sub(r"\D", "", telefone)`, recusa `len < 10`, schema `public.parceiros` e query parametrizada `%s` | Impede SQL injection, evita dependência de `search_path` e bloqueia lixo antes de abrir conexão do pool. |
+| **Isolamento de Sessão (`app/api.py`, `app/agent.py`)** | `thread_id = f"parceiro-{parceiro['id']}"` canônico + `contexto_message` via `RunnableConfig` | Evita colisão/duplicação de memória por máscara de telefone e mantém o grafo único sem *closures* por cliente. |
+| **Migração de Schema (`migrate.py`)** | `AsyncPostgresSaver.setup()` isolado em script avulso fora da API | Elimina *race condition* e *schema drift* quando múltiplas réplicas sobem juntas. |
+| **Container (`Dockerfile`, `.dockerignore`)** | `USER appuser` (não-root), `CMD` em *exec form* (PID 1), `PYTHONUNBUFFERED=1`, `.env` no `.dockerignore` | Aplica menor privilégio, garante shutdown limpo (`SIGTERM`), impede perda de logs e nunca embute segredos na imagem. |
+| **Rede & Segredos (AWS EC2)** | Security Group `/32` nas portas `22` e `8000`; `.env` fora do Git e da imagem Docker | Restringe acesso apenas ao IP autorizado e separa código versionado de credenciais de runtime. |
 
 ---
 
-## Estrutura do Projeto
+## 🔌 Endpoints & Estrutura do Projeto
+
+| Método | Rota | Descrição | Retorno Esperado |
+| :--- | :--- | :--- | :--- |
+| `GET` | `/healthz` | Health check do serviço para validação de disponibilidade | `{"ok": true}` |
+| `POST` | `/chat` | Consulta parceiro, carrega histórico no Postgres e executa turno no LangGraph | `{"resposta": "..."}` |
 
 ```text
 aws_deploy/
 ├── app/
 │   ├── __init__.py      # Marca app como pacote Python
-│   ├── config.py        # Variáveis de ambiente (.env / runtime) e timeouts
+│   ├── config.py        # Variáveis de ambiente (.env / runtime), SUPABASE_ID e timeouts
 │   ├── db.py            # AsyncConnectionPool e consulta parametrizada em public.parceiros
-│   ├── llm.py           # Contrato ModeloDeChat, FakeLLM offline e adaptador Gemini
-│   ├── agent.py         # Montagem de contexto e compilação única do grafo LangGraph
-│   └── api.py           # FastAPI lifespan, GET /healthz e POST /chat
-├── Dockerfile           # Imagem python:3.12-slim com uv, appuser e Uvicorn PID 1
-├── .dockerignore        # Impede .env, .venv e artefatos locais na imagem
+│   ├── llm.py           # Contrato ModeloDeChat (Protocol), FakeLLM e adaptador Gemini
+│   ├── agent.py         # montar_contexto() e compilação única do grafo LangGraph
+│   └── api.py           # lifespan, GET /healthz, ChatRequest e POST /chat
+├── Dockerfile           # python:3.12-slim + uv + cache de camadas + appuser + Uvicorn PID 1
+├── .dockerignore        # Bloqueia .env, .venv e artefatos locais do build
 ├── .env.example         # Contrato de variáveis de ambiente
-├── migrate.py           # Script avulso para criar tabelas do checkpointer (1x)
+├── migrate.py           # Criação avulsa das tabelas do checkpointer (1x)
 ├── pyproject.toml       # Dependências enxutas de runtime
+├── uv.lock              # Lockfile determinístico das dependências
 └── README.md
 ```
 
 ---
 
-## Como Rodar Localmente
+## 🚀 Como Rodar
+
+### Pré-requisitos
+* [`uv`](https://docs.astral.sh/uv/getting-started/installation/) e [Docker](https://www.docker.com/)
+* Banco PostgreSQL (local ou Supabase)
 
 ### 1. Configurar variáveis de ambiente
-
-Copie o modelo para `.env` (nunca versionado no Git):
-
 ```bash
 cp .env.example .env
 ```
 
 Pontos de atenção no `.env`:
-- **Supabase Pooler:** além de `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT` e `DB_NAME`, preencha `SUPABASE_ID` com o project ref (`SEU_PROJETO_REF`).
-- **Modo offline sem custo:** mantenha `LLM_PROVIDER=fake` para testar todo o pipeline usando o `FakeLLM` (~50 ms). Troque para `gemini` quando quiser usar `GOOGLE_API_KEY`.
+* **Supabase Pooler:** preencha `DB_USER`, `DB_PASSWORD`, `DB_HOST`, `DB_PORT`, `DB_NAME` e `SUPABASE_ID` (`SEU_PROJETO_REF`).
+* **Modo offline sem custo:** use `LLM_PROVIDER=fake` para validar o pipeline com `FakeLLM` (~50 ms). Troque para `gemini` quando quiser usar `GOOGLE_API_KEY`.
 
 ### 2. Criar as tabelas do checkpointer (1 única vez)
-
-Caso o banco ainda não possua as tabelas do `AsyncPostgresSaver`:
-
 ```bash
 uv run --with-requirements pyproject.toml python migrate.py
 ```
 
-### 3. Executar direto com `uv`
-
+### 3. Executar localmente (com `uv` ou Docker)
 ```bash
+# Opção A — direto com uv
 uv sync
 uv run uvicorn app.api:app --host 0.0.0.0 --port 8000
-```
 
-### 4. Executar via Docker (ambiente idêntico à nuvem)
-
-```bash
+# Opção B — via Docker (espelho de produção)
 docker build -t sales-agent-ifood .
 docker run --rm --env-file .env -p 8000:8000 sales-agent-ifood
 ```
 
-*(Caso a porta `8000` já esteja em uso no host local, mapeie outra porta externa mantendo a `8000` no container: `-p 8001:8000`.)*
+*(Se a porta `8000` já estiver em uso no host local, mapeie outra porta externa mantendo a `8000` no container: `-p 8001:8000`.)*
 
----
-
-## Endpoints da API
-
-### `GET /healthz`
-Verifica se o serviço está de pé para receber tráfego.
-
+### 4. Testar os endpoints
 ```bash
 curl http://localhost:8000/healthz
-```
-
-```json
-{"ok": true}
-```
-
-### `POST /chat`
-Identifica o parceiro pelo telefone, carrega o contexto e executa um turno da conversa preservando o histórico no PostgreSQL.
-
-```bash
 curl -X POST http://localhost:8000/chat \
   -H "Content-Type: application/json" \
   -d '{"telefone": "5511900000001", "texto": "Oi, qual o status do meu cadastro?"}'
 ```
 
-```json
-{"resposta": "Olá! O cadastro da sua loja está completo e vocês já estão elegíveis para vender."}
-```
-
 ---
 
-## Deploy na AWS (EC2 + Docker)
+## ☁️ Deploy na AWS (EC2 + Docker)
 
-Fluxo limpo mantendo o `.env` fora do Git e dentro apenas da instância:
+Fluxo mantendo o `.env` fora do Git e apenas em runtime no container da instância:
 
 1. **Security Group da EC2:** liberar entrada apenas para o seu IP (`/32`) nas portas `22` (SSH) e `8000` (API).
-2. **Na instância EC2 (Ubuntu):**
-
+2. **Setup inicial na instância EC2 (Ubuntu):**
 ```bash
 sudo apt-get update && sudo apt-get install -y docker.io git
-git clone <URL_DO_SEU_REPOSITORIO> aws_deploy
+git clone https://github.com/jsantos-aie/sales-agent-aws.git aws_deploy
 cd aws_deploy
-# Crie o .env na EC2 (chmod 600 .env) com as variáveis de produção
-```
-
-3. **Build e subida em segundo plano:**
-
-```bash
+# Crie o .env na EC2 (chmod 600 .env) com as variáveis de ambiente
 sudo docker build -t sales-agent-ifood .
 sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -p 8000:8000 sales-agent-ifood
-sudo docker logs -f sales-agent
 ```
 
-4. **Atualizações futuras após `git push`:**
-
+3. **Atualizações após `git push`:**
 ```bash
 cd ~/aws_deploy && git pull
 sudo docker build -t sales-agent-ifood .
@@ -170,8 +185,7 @@ sudo docker stop sales-agent && sudo docker rm sales-agent
 sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -p 8000:8000 sales-agent-ifood
 ```
 
-5. **Validação pela internet:**
-
+4. **Validação remota:**
 ```bash
 curl http://<IP_PUBLICO_EC2>:8000/healthz
 curl -X POST http://<IP_PUBLICO_EC2>:8000/chat \
@@ -179,14 +193,14 @@ curl -X POST http://<IP_PUBLICO_EC2>:8000/chat \
   -d '{"telefone": "5511900000001", "texto": "Oi"}'
 ```
 
-> **FinOps:** ao encerrar os testes do dia, interrompa (*Stop*) a instância no console da AWS para zerar a cobrança de computação; o `--restart unless-stopped` sobe o container automaticamente quando a máquina for iniciada novamente.
+> **FinOps:** ao encerrar os testes do dia, execute **Stop** na instância no console da AWS para zerar a cobrança de computação; como o container usa `--restart unless-stopped`, a API volta automaticamente ao dar **Start**.
 
 ---
 
-## Roadmap de Evolução (5 Estágios)
+## 🗺️ Roadmap
 
 - [x] **Estágio 1 — Fundação & Deploy Inicial:** Event Loop livre, `lifespan`, grafo compilado 1x + `RunnableConfig`, `Protocol`/`FakeLLM`, Docker não-root e EC2 na AWS.
-- [ ] **Estágio 2 — Escala Horizontal & Borda:** múltiplas réplicas stateless atrás de Load Balancer, orçamento de timeout abaixo do LB, semântica HTTP (`429`/`503`/`504`) e assinatura HMAC/JWT.
-- [ ] **Estágio 3 — Dados, Pooler & Segurança:** dimensionamento de pool + Transaction Pooler, anti-IDOR determinístico nas tools, `ON CONFLICT` idempotente e SQL exato vs RAG.
+- [ ] **Estágio 2 — Escala Horizontal & Borda:** múltiplas réplicas *stateless* atrás de Load Balancer, orçamento de timeout abaixo do LB, semântica HTTP (`429`/`503`/`504`) e assinatura HMAC/JWT.
+- [ ] **Estágio 3 — Dados, Pooler & Segurança:** dimensionamento de pool + Transaction Pooler, anti-IDOR determinístico nas tools, `ON CONFLICT` idempotente e SQL exato × RAG.
 - [ ] **Estágio 4 — Filas, Debounce & Concorrência:** webhook desacoplado, lock distribuído com TTL + `owner_id`, debounce seguro (`WHERE id = ANY(%s)`), `ProcessPoolExecutor` e KEDA.
 - [ ] **Estágio 5 — AI Gateway & Governança:** `trim_messages` com `start_on="human"`, roteamento híbrido + HITL, FinOps 80/20 + Circuit Breaker, OpenTelemetry + LGPD e Evals no CI.
