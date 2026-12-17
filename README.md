@@ -158,8 +158,8 @@ uv sync
 uv run uvicorn app.api:app --host 0.0.0.0 --port 8000
 
 # Opção B — via Docker (espelho de produção)
-docker build -t sales-agent-ifood .
-docker run --rm --env-file .env -p 8000:8000 sales-agent-ifood
+docker build -t sales-agent-aws .
+docker run --rm --env-file .env -p 8000:8000 sales-agent-aws
 ```
 
 *(Se a porta `8000` já estiver em uso no host local, mapeie outra porta externa mantendo a `8000` no container: `-p 8001:8000`.)*
@@ -186,16 +186,16 @@ sudo apt-get update && sudo apt-get install -y docker.io git
 git clone https://github.com/jsantos-aie/sales-agent-aws.git aws_deploy
 cd aws_deploy
 # Crie o .env na EC2 (chmod 600 .env) com as variáveis de ambiente
-sudo docker build -t sales-agent-ifood .
-sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -p 8000:8000 sales-agent-ifood
+sudo docker build -t sales-agent-aws .
+sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -p 8000:8000 sales-agent-aws
 ```
 
 3. **Atualizações após `git push`:**
 ```bash
 cd ~/aws_deploy && git pull
-sudo docker build -t sales-agent-ifood .
+sudo docker build -t sales-agent-aws .
 sudo docker stop sales-agent && sudo docker rm sales-agent
-sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -p 8000:8000 sales-agent-ifood
+sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -p 8000:8000 sales-agent-aws
 ```
 
 4. **Validação remota:**

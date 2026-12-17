@@ -1,10 +1,11 @@
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
-from langchain_core.runnables import RunnableConfig
+
 from app.llm import get_llm
 
 SYSTEM_PROMPT = (
-    "Você é a consultora comercial do iFood para restaurantes parceiros. "
+    "Você é a consultora comercial do FoodCo para restaurantes parceiros. "
     "Responda em português, com frases curtas, usando só os dados do contexto."
 )
 
@@ -25,7 +26,12 @@ def criar_grafo(pool):
 
     async def chamar_modelo(state: MessagesState, config: RunnableConfig):
 
-        mensagens = [("system", SYSTEM_PROMPT + "\n\n" + config['configurable']["contexto_message"])] + state["messages"]
+        mensagens = [
+            (
+                "system",
+                SYSTEM_PROMPT + "\n\n" + config["configurable"]["contexto_message"],
+            )
+        ] + state["messages"]
         resposta = await llm.ainvoke(mensagens)
         return {"messages": [resposta]}
 

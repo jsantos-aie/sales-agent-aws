@@ -864,11 +864,12 @@ wheels = [
 ]
 
 [[package]]
-name = "sales-agent-ifood"
+name = "sales-agent-aws"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "fastapi" },
+    { name = "google-genai" },
     { name = "langchain-core" },
     { name = "langchain-google-genai" },
     { name = "langgraph" },
@@ -883,6 +884,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "google-genai", specifier = ">=3.9.0" },
     { name = "langchain-core", specifier = ">=1.0" },
     { name = "langchain-google-genai", specifier = ">=4.0" },
     { name = "langgraph", specifier = ">=1.0" },

@@ -24,7 +24,11 @@ def montar_url_migracao() -> str:
 
     faltando = [
         nome
-        for nome, valor in (("DB_USER", user), ("DB_PASSWORD", password), ("DB_HOST", host))
+        for nome, valor in (
+            ("DB_USER", user),
+            ("DB_PASSWORD", password),
+            ("DB_HOST", host),
+        )
         if not valor
     ]
     if faltando:

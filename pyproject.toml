@@ -1,5 +1,5 @@
 [project]
-name = "sales-agent-ifood"
+name = "sales-agent-aws"
 version = "0.1.0"
 description = "Agente de atendimento comercial em FastAPI + LangGraph para deploy na AWS"
 requires-python = ">=3.12,<3.14"
@@ -14,4 +14,5 @@ dependencies = [
     "psycopg[binary]>=3.2",
     "psycopg-pool>=3.2",
     "python-dotenv>=1.0",
+    "google-genai>=3.9.0",
 ]

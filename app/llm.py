@@ -1,18 +1,63 @@
-import os
 import asyncio
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_core.messages import AIMessage
-from app.config import GEMINI_MODEL, GOOGLE_API_KEY, LLM_TIMEOUT_S, LLM_MAX_RETRIES
+import os
 from typing import Protocol
 
+from google import genai
+from google.genai import types
+from langchain_core.messages import AIMessage
+from langchain_google_genai import ChatGoogleGenerativeAI
+
+from app.config import (
+    EMBEDDING_DIMS,
+    EMBEDDING_MODEL,
+    GEMINI_MODEL,
+    GOOGLE_API_KEY,
+    LLM_MAX_RETRIES,
+    LLM_TIMEOUT_S,
+)
+
+
 class ModeloDeChat(Protocol):
-    async def ainvoke(self, mensagens):
-        pass
+    async def ainvoke(self, mensagens): ...
+
+
+class Embedder(Protocol):
+    async def embed(
+        self, texto: str, task_type: str = "RETRIEVAL_QUERY"
+    ) -> list[float]: ...
+
+
+class GeminiEmbedder:
+    def __init__(self):
+        self.client = genai.Client(api_key=GOOGLE_API_KEY)
+
+    async def embed(
+        self, texto: str, task_type: str = "RETRIEVAL_QUERY"
+    ) -> list[float]:
+        resp = await self.client.aio.models.embed_content(
+            model=EMBEDDING_MODEL,
+            contents=texto,
+            config=types.EmbedContentConfig(
+                output_dimensionality=EMBEDDING_DIMS,
+                task_type=task_type,
+            ),
+        )
+        return list(resp.embeddings[0].values)
+
+
+class FakeEmbedder:
+    async def embed(
+        self, texto: str, task_type: str = "RETRIEVAL_QUERY"
+    ) -> list[float]:
+        await asyncio.sleep(0.01)
+        return [0.1] * EMBEDDING_DIMS
+
 
 class FakeLLM:
     async def ainvoke(self, mensagens):
         await asyncio.sleep(0.05)
-        return AIMessage(content='resposta do teste')
+        return AIMessage(content="resposta do teste")
+
 
 def get_llm() -> ModeloDeChat:
     if os.getenv("LLM_PROVIDER") == "fake":
@@ -24,3 +69,9 @@ def get_llm() -> ModeloDeChat:
         timeout=LLM_TIMEOUT_S,
         max_retries=LLM_MAX_RETRIES,
     )
+
+
+def get_embedder() -> Embedder:
+    if os.getenv("LLM_PROVIDER") == "fake":
+        return FakeEmbedder()
+    return GeminiEmbedder()
