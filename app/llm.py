@@ -19,6 +19,7 @@ from app.config import (
 
 class ModeloDeChat(Protocol):
     async def ainvoke(self, mensagens): ...
+    def bind_tools(self, tools): ...
 
 
 class Embedder(Protocol):
@@ -58,6 +59,9 @@ class FakeLLM:
         await asyncio.sleep(0.05)
         return AIMessage(content="resposta do teste")
 
+    def bind_tools(self, tools):
+        return self
+
 
 def get_llm() -> ModeloDeChat:
     if os.getenv("LLM_PROVIDER") == "fake":
@@ -72,6 +76,7 @@ def get_llm() -> ModeloDeChat:
 
 
 def get_embedder() -> Embedder:
-    if os.getenv("LLM_PROVIDER") == "fake":
+    provider = os.getenv("EMBEDDER_PROVIDER") or os.getenv("LLM_PROVIDER")
+    if provider == "fake":
         return FakeEmbedder()
     return GeminiEmbedder()

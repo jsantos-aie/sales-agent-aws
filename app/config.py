@@ -31,4 +31,3 @@ LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "1"))
 
 WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "")
 CHAT_TOKEN = os.getenv("CHAT_TOKEN", "")
-

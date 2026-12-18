@@ -84,6 +84,8 @@ async def atender(pool: AsyncConnectionPool, grafo, telefone: str, texto: str) -
             "configurable": {
                 "thread_id": f"parceiro-{parceiro['id']}",
                 "contexto_message": montar_contexto(parceiro),
+                "parceiro_id": str(parceiro["id"]),
+                "optout_em": parceiro["optout_em"],
             },
             "recursion_limit": 8,
         }
