@@ -1,4 +1,5 @@
 import json
+import asyncio
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from app.db import buscar_playbook_hibrido, criar_proposta, listar_produtos
@@ -27,7 +28,8 @@ def criar_tools(pool: AsyncConnectionPool, embedder: Embedder):
         resistências do restaurante (preço, concorrente, tempo, desconto)
         """
         try:
-            vetor = await embedder.embed(consulta, task_type="RETRIEVAL_QUERY")
+            async with asyncio.timeout(3):
+                vetor = await embedder.embed(consulta, task_type="RETRIEVAL_QUERY")
         except Exception:
             vetor = None
 

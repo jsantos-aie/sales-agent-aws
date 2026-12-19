@@ -1,6 +1,8 @@
+from zoneinfo import ZoneInfo
 import json
 import re
-from datetime import date
+from datetime import datetime
+import secrets
 
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
@@ -157,6 +159,12 @@ SQL_PROPOSTA_POR_CHAVE = """
         chave_idempotencia = %(chave_idempotencia)s
 """
 
+def data_brasilia(agora: datetime | None = None) -> str:
+    if agora is None:
+        agora = datetime.now(ZoneInfo("America/Sao_Paulo"))
+    return agora.astimezone(ZoneInfo("America/Sao_Paulo")).date().isoformat()
+
+
 
 def create_pool() -> AsyncConnectionPool:
 
@@ -249,7 +257,7 @@ def montar_valores_produto(produto: dict) -> dict:
     }
 
 
-async def criar_proposta(pool, parceiro_id: str, produto_codigo: str) -> dict:
+async def criar_proposta(pool, parceiro_id: str, produto_codigo: str, agora: datetime | None = None) -> dict:
     async with pool.connection() as conn:
         async with conn.cursor(row_factory=dict_row) as cur:
             await cur.execute(SQL_PARCEIRO_POR_ID, {"id": parceiro_id})
@@ -262,9 +270,9 @@ async def criar_proposta(pool, parceiro_id: str, produto_codigo: str) -> dict:
             if not produto:
                 return {"ok": False, "motivo": "Não foi possível encontrar o produto"}
 
-            chave = f"{parceiro_id}:{produto_codigo}:{date.today().isoformat()}"
+            chave = f"{parceiro_id}:{produto_codigo}:{data_brasilia(agora)}"
             valores = montar_valores_produto(produto)
-            link = f"https://portal.foodco.example/propostas/{chave}"
+            link = f"https://portal.foodco.example/propostas/{secrets.token_urlsafe(16)}"
 
             await cur.execute(
                 SQL_INSERIR_PROPOSTA,

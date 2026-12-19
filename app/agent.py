@@ -73,18 +73,6 @@ def criar_grafo(pool, llm=None, embedder=None, checkpointer=None):
         resposta = await llm_com_tools.ainvoke(mensagens)
         return {"messages": [resposta]}
 
-    """
-    async def chamar_modelo(state: MessagesState, config: RunnableConfig):
-
-        mensagens = [
-            (
-                "system",
-                SYSTEM_PROMPT + "\n\n" + config["configurable"]["contexto_message"],
-            )
-        ] + state["messages"]
-        resposta = await llm.ainvoke(mensagens)
-        return {"messages": [resposta]} """
-
     builder = StateGraph(MessagesState)
     builder.add_node("checar_guardrail", checar_guardrails)
     builder.add_node("agente_vendas", agente_vendas)

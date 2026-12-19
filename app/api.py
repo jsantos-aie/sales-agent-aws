@@ -1,13 +1,16 @@
+import httpx2
 import asyncio
 import hashlib
 import hmac
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from langchain_core.exceptions import ModelRateLimitError, ModelTimeoutError
+from langchain_core.exceptions import ModelRateLimitError, ModelTimeoutError, ModelAPIError
 from psycopg import OperationalError
 from psycopg_pool import AsyncConnectionPool, PoolTimeout
 from pydantic import BaseModel
+from pydantic import Field
+from langgraph.errors import GraphRecursionError
 
 from app.agent import criar_grafo, montar_contexto
 from app.config import CHAT_TOKEN, WHATSAPP_APP_SECRET
@@ -70,7 +73,7 @@ async def verificar_token(authorization: str = Header("")):
 
 class ChatRequest(BaseModel):
     telefone: str
-    texto: str
+    texto: str = Field(min_length=1, max_length=2000)
 
 
 async def atender(pool: AsyncConnectionPool, grafo, telefone: str, texto: str) -> str:
@@ -90,16 +93,22 @@ async def atender(pool: AsyncConnectionPool, grafo, telefone: str, texto: str) -
             "recursion_limit": 8,
         }
 
-        resultado = await grafo.ainvoke({"messages": [("user", texto)]}, config=config)
 
-        return (
-            resultado["messages"][-1].text or ""
-        ).strip() or "Desculpe, não consegui responder agora"
+        async with asyncio.timeout(25):
 
-    except (asyncio.TimeoutError, ModelTimeoutError):
+            resultado = await grafo.ainvoke({"messages": [("user", texto)]}, config=config)
+
+            return (
+                resultado["messages"][-1].text or ""
+            ).strip() or "Desculpe, não consegui responder agora"
+
+    except GraphRecursionError:
+        return 'Não consegui concluir sua consulta agora. Pode reformular sua solicitação?'
+
+    except (asyncio.TimeoutError, ModelTimeoutError, httpx2.TimeoutException):
         raise HTTPException(504, "Gateway Timeout")
 
-    except (OperationalError, PoolTimeout):
+    except (OperationalError, PoolTimeout, ModelAPIError):
         raise HTTPException(503, "Service Unavailable")
 
     except ModelRateLimitError:
