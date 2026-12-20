@@ -92,3 +92,9 @@ INSERT INTO public.playbook_objecoes (id, tipo, argumento, ordem, ativo) VALUES
     (5, 'ja_tentei', 'O Portal do Parceiro mostra o resultado semana a semana: dá para acompanhar.', 0, true),
     (6, 'outro', 'Entenda a preocupação com uma pergunta aberta antes de argumentar.', 0, true)
 ON CONFLICT (id) DO NOTHING;
+
+SELECT setval(
+    pg_get_serial_sequence('public.playbook_objecoes', 'id'),
+    COALESCE((SELECT max(id) FROM public.playbook_objecoes), 1),
+    true
+);

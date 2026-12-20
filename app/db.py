@@ -32,15 +32,35 @@ SQL_PRODUTOS = """
 """
 
 SQL_PLAYBOOK_LEXICAL = """
+    WITH q AS (
+        SELECT replace(
+            plainto_tsquery('portuguese', %(consulta)s)::text, '&', '|'
+        )::tsquery AS tsq
+    )
+    SELECT
+        p.id, p.tipo, p.argumento
+    FROM
+        public.playbook_objecoes p, q
+    WHERE
+        p.ativo = true
+        AND q.tsq <> ''::tsquery
+        AND p.tsv @@ q.tsq
+    ORDER BY
+        ts_rank_cd(p.tsv, q.tsq) DESC
+    LIMIT
+        %(limite)s
+"""
+
+SQL_PLAYBOOK_FALLBACK_OUTRO = """
     SELECT
         id, tipo, argumento
     FROM
         public.playbook_objecoes
     WHERE
         ativo = true
-        AND tsv @@ plainto_tsquery('portuguese', %(consulta)s)
+        AND tipo = 'outro'
     ORDER BY
-        ts_rank_cd(tsv, plainto_tsquery('portuguese', %(consulta)s)) DESC    
+        ordem
     LIMIT
         %(limite)s
 """
@@ -226,7 +246,11 @@ async def buscar_playbook_hibrido(
                         "max_dist": max_dist,
                     },
                 )
-            return await cur.fetchall()
+            resultados = await cur.fetchall()
+            if not resultados:
+                await cur.execute(SQL_PLAYBOOK_FALLBACK_OUTRO, {"limite": limite})
+                resultados = await cur.fetchall()
+            return resultados
 
 
 def validar_parceiro_para_proposta(parceiro: dict | None) -> str | None:

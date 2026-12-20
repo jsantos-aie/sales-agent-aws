@@ -21,6 +21,7 @@ def montar_url_migracao() -> str:
     host = os.getenv("DB_HOST", "").strip()
     port = os.getenv("DB_PORT", "5432").strip() or "5432"
     name = os.getenv("DB_NAME", "postgres").strip() or "postgres"
+    supabase_id = os.getenv("SUPABASE_ID", "").strip()
 
     faltando = [
         nome
@@ -38,8 +39,9 @@ def montar_url_migracao() -> str:
         )
         sys.exit(1)
 
+    user_full = f"{user}.{supabase_id}" if supabase_id else user
     senha_escapada = quote_plus(password)
-    return f"postgresql://{user}:{senha_escapada}@{host}:{port}/{name}"
+    return f"postgresql://{user_full}:{senha_escapada}@{host}:{port}/{name}"
 
 
 async def executar_migracao() -> None:

@@ -7,6 +7,8 @@ from app.llm import get_embedder, get_llm
 from app.tools import criar_tools
 
 
+PROMPT_VERSION = "v1"
+
 SYSTEM_PROMPT = """
     Você é a consultora comercial do FoodCo para restaurantes parceiros.
     Responda em português, com frases curtas, usando só os dados do contexto.
