@@ -1,5 +1,9 @@
+import asyncio
+import hashlib
+import hmac
 import json
 import logging
+import time
 from contextlib import asynccontextmanager
 
 from langchain_core.messages import AIMessage
@@ -185,6 +189,103 @@ def test_log_json_por_turno_sem_pii(criar_cliente, caplog):
     assert dados["tools_usadas"] == []
     assert "5511988887777" not in raw
     assert "segredo do cliente 123" not in raw
+    assert api.logger.getEffectiveLevel() == logging.INFO
+    assert len(api.logger.handlers) >= 1
+
+
+def test_webhook_hmac_fail_closed_e_assinatura_valida(criar_cliente, monkeypatch):
+    client = criar_cliente()
+    corpo = b'{"from": "5511900000001", "text": "oi"}'
+
+    monkeypatch.setattr(api, "WHATSAPP_APP_SECRET", "")
+    resp_sem_segredo = client.post(
+        "/webhook/whatsapp",
+        content=corpo,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=abc"},
+    )
+    assert resp_sem_segredo.status_code == 401
+
+    monkeypatch.setattr(api, "WHATSAPP_APP_SECRET", "segredo")
+    resp_invalida = client.post(
+        "/webhook/whatsapp",
+        content=corpo,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": "sha256=errada"},
+    )
+    assert resp_invalida.status_code == 401
+
+    assinatura = "sha256=" + hmac.new(b"segredo", corpo, hashlib.sha256).hexdigest()
+    resp_valida = client.post(
+        "/webhook/whatsapp",
+        content=corpo,
+        headers={"Content-Type": "application/json", "X-Hub-Signature-256": assinatura},
+    )
+    assert resp_valida.status_code == 200
+    assert "resposta" in resp_valida.json()
+
+
+def test_resposta_vazia_retorna_fallback(criar_cliente):
+    class EmptyLLM:
+        async def ainvoke(self, mensagens):
+            return AIMessage(content="   ")
+
+        def bind_tools(self, tools):
+            return self
+
+    client = criar_cliente(llm=EmptyLLM())
+    resp = client.post(
+        "/chat",
+        json={"telefone": "5511900000001", "texto": "oi"},
+        headers=HEADERS_VALIDOS,
+    )
+    assert resp.status_code == 200
+    assert resp.json()["resposta"] == "Desculpe, não consegui responder agora"
+
+
+def test_timeout_total_do_turno_retorna_504(criar_cliente, monkeypatch):
+    class SlowLLM:
+        async def ainvoke(self, mensagens):
+            await asyncio.sleep(1.0)
+            return AIMessage(content="tarde demais")
+
+        def bind_tools(self, tools):
+            return self
+
+    monkeypatch.setattr(api, "TURN_TIMEOUT_S", 0.15)
+    client = criar_cliente(llm=SlowLLM())
+    t0 = time.perf_counter()
+    resp = client.post(
+        "/chat",
+        json={"telefone": "5511900000001", "texto": "oi"},
+        headers=HEADERS_VALIDOS,
+    )
+    dt = time.perf_counter() - t0
+    assert resp.status_code == 504
+    assert dt < 0.8
+
+
+def test_embedding_lento_cai_no_fallback_lexical(monkeypatch):
+    class SlowEmbedder:
+        async def embed(self, texto, task_type="RETRIEVAL_QUERY"):
+            await asyncio.sleep(0.5)
+            return [0.1] * 768
+
+    vetores_recebidos = []
+
+    async def fake_buscar_playbook(pool, consulta, vetor, limite=3):
+        vetores_recebidos.append(vetor)
+        return [{"id": 1, "tipo": "preco", "argumento": "ok"}]
+
+    monkeypatch.setattr(tools_mod, "EMBED_TIMEOUT_S", 0.1)
+    monkeypatch.setattr(tools_mod, "buscar_playbook_hibrido", fake_buscar_playbook)
+    tools = criar_tools(pool=None, embedder=SlowEmbedder())
+    tool = next(t for t in tools if t.name == "playbook_objecoes")
+
+    t0 = time.perf_counter()
+    asyncio.run(tool.ainvoke({"consulta": "caro"}))
+    dt = time.perf_counter() - t0
+
+    assert vetores_recebidos == [None]
+    assert dt < 0.4
 
 
 def test_migrate_url_respeita_supabase_id(monkeypatch):

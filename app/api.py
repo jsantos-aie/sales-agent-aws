@@ -21,6 +21,13 @@ from app.config import CHAT_TOKEN, WHATSAPP_APP_SECRET
 from app.db import buscar_parceiro, create_pool
 
 logger = logging.getLogger("sales_agent")
+if not logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(_handler)
+logger.setLevel(logging.INFO)
+
+TURN_TIMEOUT_S = 25
 
 
 @asynccontextmanager
@@ -151,7 +158,7 @@ async def atender(pool: AsyncConnectionPool, grafo, telefone: str, texto: str) -
             "recursion_limit": 8,
         }
 
-        async with asyncio.timeout(25):
+        async with asyncio.timeout(TURN_TIMEOUT_S):
             resultado = await grafo.ainvoke(
                 {"messages": [("user", texto)]}, config=config
             )

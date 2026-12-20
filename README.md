@@ -23,13 +23,13 @@
 
 Este projeto demonstra como tirar um agente conversacional de vendas de um protótipo de notebook e estruturá-lo como um **serviço web assíncrono, *stateless* em RAM, com separação clara de responsabilidades e evoluindo rumo à produção (limitações conhecidas documentadas abaixo)**:
 
-* **Runtime 100% Assíncrono & Lifecycle Limpo:** execução `async/await` ponta a ponta (`FastAPI`, `psycopg_pool` com `check_connection` e `max_lifetime=300`, `grafo.ainvoke` e `client.aio.models.embed_content`). O `lifespan` abre o pool e compila o grafo **1 única vez** no boot; no Docker em formato `exec` (`CMD ["uvicorn", ...]`), o Uvicorn roda como PID 1 e fecha o pool limpo no `finally` ao receber `SIGTERM`.
+* **Runtime 100% Assíncrono & Lifecycle Limpo:** execução `async/await` ponta a ponta (`FastAPI`, `psycopg_pool` com `check_connection` e `max_lifetime=300`, `grafo.ainvoke` e `client.aio.models.embed_content`). O `lifespan` abre o pool e compila o grafo **1 única vez** no boot e fecha o pool no `finally`; o `Dockerfile` usa *exec form* (`CMD ["uvicorn", ...]`) para repassar `SIGTERM` ao PID 1 (teste de `docker stop` em container real ainda pendente).
 * **Grafo Híbrido (Workflow Determinístico + ReAct):** o grafo começa no nó determinístico `checar_guardrail` (encerra conversas de parceiros com `optout_em` sem chamar o LLM) e só então roteia para `agente_vendas ⇄ ToolNode` com `trim_messages(..., strategy="last", start_on="human", allow_partial=False)` e separação entre `SYSTEM_PROMPT` estático e contexto dinâmico (estrutura preparada para Prompt Caching quando o prefixo atingir o mínimo do provedor — 2.048 tokens no Gemini 2.5).
-* **Roteamento de Dados (SQL Exato × RAG Híbrido no PostgreSQL):** preços, mensalidades, comissões e taxas saem de **SQL exato** (`consultar_catalogo` em `public.produtos`), enquanto objeções comerciais usam **busca híbrida** (`playbook_objecoes` em `public.playbook_objecoes`) combinando `tsvector`/GIN (pesos `A`/`B`) + `pgvector`/HNSW (distância de cosseno com threshold `<= 0.40`) fundidos por **RRF (`k=60`)**, com **fallback lexical automático** em erro ou travamento (`asyncio.timeout(3)` no embedding) usando `OR` (`|`) + fallback para `tipo = 'outro'` (`10/12` frases medidas em Postgres descartável; regra de volta se falsos positivos > 20%).
+* **Roteamento de Dados (SQL Exato × RAG Híbrido no PostgreSQL):** preços, mensalidades, comissões e taxas saem de **SQL exato** (`consultar_catalogo` em `public.produtos`), enquanto objeções comerciais usam **busca híbrida** (`playbook_objecoes` em `public.playbook_objecoes`) combinando `tsvector`/GIN (pesos `A`/`B`) + `pgvector`/HNSW (distância de cosseno com threshold `<= 0.40`, testada manualmente no Supabase) fundidos por **RRF (`k=60`)**, com **fallback lexical automático** em erro ou travamento (`EMBED_TIMEOUT_S = 3` no embedding) usando `OR` (`|`) + fallback para `tipo = 'outro'` (`10/12` frases medidas no CI/Postgres descartável; regra de volta se falsos positivos > 20%).
 * **Anti-IDOR, Regras Puras & Idempotência Atômica:** `registrar_proposta(produto_codigo, config: RunnableConfig)` oculta `config` do schema JSON enviado ao LLM — o `parceiro_id` é sempre injetado pelo servidor. A elegibilidade é validada em funções puras (`validar_parceiro_para_proposta`, `montar_valores_produto`) e a escrita grava snapshot `valores jsonb` com `INSERT ... ON CONFLICT (chave_idempotencia) DO NOTHING RETURNING ...`, usando a data no fuso `America/Sao_Paulo` (`data_brasilia`) na chave e token opaco (`secrets.token_urlsafe(16)`) no `link` sem expor o `parceiro_id`.
-* **Borda Segura & Orçamento de Timeout:** autenticação `Bearer` (`POST /chat`) e assinatura HMAC `sha256` *fail-closed* (`POST /webhook/whatsapp`) comparadas em tempo constante (`hmac.compare_digest`), `ChatRequest.texto` limitado com `Field(min_length=1, max_length=2000)` (`422`), `LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` (total de tentativas na `google-genai`: `1` = sem repetição), `asyncio.timeout(25)` em volta de `grafo.ainvoke` (corte de 25 s entra na suíte automatizada da Fase 2), `recursion_limit: 8` na raiz do `config`, `GraphRecursionError` retornando resposta útil em texto (`200`), fallback para resposta vazia e tradução HTTP medida contra servidor local falso com o cliente real (`httpx2.TimeoutException` → `504`, `ModelAPIError`/5xx e banco/pool → `503`, `ModelRateLimitError` → `429` com `Retry-After: 3`, pedido inválido `400` do provedor → `500`).
+* **Borda Segura & Orçamento de Timeout:** autenticação `Bearer` (`POST /chat`) e assinatura HMAC `sha256` *fail-closed* (`POST /webhook/whatsapp`) comparadas em tempo constante (`hmac.compare_digest`), `ChatRequest.texto` limitado com `Field(min_length=1, max_length=2000)` (`422`), `LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` (total de tentativas na `google-genai`: `1` = sem repetição), `TURN_TIMEOUT_S = 25` (`asyncio.timeout(TURN_TIMEOUT_S)` em volta de `grafo.ainvoke`), `recursion_limit: 8` na raiz do `config`, `GraphRecursionError` retornando resposta útil em texto (`200`), fallback para resposta vazia e tradução HTTP medida contra servidor local falso com o cliente real (`httpx2.TimeoutException` → `504`, `ModelAPIError`/5xx e banco/pool → `503`, `ModelRateLimitError` → `429` com `Retry-After: 3`, pedido inválido `400` do provedor → `500`).
 * **Inversão de Dependência & Desacoplamento (DIP):** contratos `Protocol` (`ModeloDeChat` e `Embedder`) com `FakeLLM` e `FakeEmbedder` (`EMBEDDER_PROVIDER` com fallback para `LLM_PROVIDER`) e `criar_grafo(pool, llm=None, embedder=None, checkpointer=None)` compatível com `MemorySaver()`.
-* **Observabilidade, Testes & CI:** rota `GET /readyz` independente de `/healthz`, log JSON estruturado por turno (`versao_prompt`, `duracao_ms`, `chamadas_llm`, `tokens_entrada`, `tokens_saida`, `tools_usadas`, `resultado` — sem telefone nem texto), suíte `uv run pytest` (`16 passed`: 11 offline com servidor HTTP local imitando o Gemini + 5 em Postgres 17 descartável) rodando automaticamente no GitHub Actions CI (`.github/workflows/ci.yml`).
+* **Observabilidade, Testes & CI:** rota `GET /readyz` independente de `/healthz`, log JSON estruturado por turno emitido no `StreamHandler` em nível `INFO` (`versao_prompt`, `duracao_ms`, `chamadas_llm`, `tokens_entrada`, `tokens_saida`, `tools_usadas`, `resultado` — sem telefone nem texto), suíte `uv run pytest` (`20 passed`: 15 offline com servidor HTTP local imitando o Gemini + 5 em Postgres 17 descartável) rodando automaticamente no GitHub Actions CI (`.github/workflows/ci.yml`).
 
 ---
 
@@ -63,7 +63,7 @@ sequenceDiagram
         Note over API, DB: FASE 1 - Boot do Servidor (1x no lifespan)
         API->>DB: await pool.open() - AsyncConnectionPool (prepare_threshold=None, max_lifetime=300)
         API->>Graph: criar_grafo(pool) com 3 tools (closure) e AsyncPostgresSaver(pool)
-        API-->>API: Guarda pool e grafo em app.state e expoe GET /healthz
+        API-->>API: Guarda pool e grafo em app.state e expoe GET /healthz e GET /readyz
     end
 
     rect rgba(16, 185, 129, 0.12)
@@ -104,7 +104,7 @@ sequenceDiagram
         end
     end
 
-    Note over API, DB: Shutdown limpo: ao receber SIGTERM no PID 1, lifespan executa await pool.close()
+    Note over API, DB: Shutdown no lifespan: ao encerrar o processo com SIGTERM, lifespan executa await pool.close()
 ```
 
 ---
@@ -119,8 +119,8 @@ sequenceDiagram
 | **Idempotência & Auditoria (`app/db.py`)** | `validar_parceiro_para_proposta`, `montar_valores_produto` (snapshot `jsonb`), `data_brasilia` (`America/Sao_Paulo`), `link` com `secrets.token_urlsafe(16)` e `INSERT ... ON CONFLICT (chave_idempotencia) DO NOTHING RETURNING ...` | Elimina duplicidade sob cliques/retries paralelos (mesmo entre 20:59 e 21:01 BRT), não expõe `parceiro_id` na URL e preserva os valores comerciais vigentes na data da proposta. |
 | **RAG Híbrido & Fallback (`app/db.py`, `app/tools.py`)** | CTEs `lex` (`tsvector`/GIN) + `sem` (`pgvector`/HNSW com `<= max_dist`) + `FULL OUTER JOIN USING(id)` + RRF (`k=60`) + `asyncio.timeout(3)` + `except Exception: vetor = None` | Evita lixo no prompt quando nada passa no threshold e degrada automaticamente para busca lexical em erro ou travamento do embedding (> 3 s). |
 | **Memória & Prefixo Fixo (`app/agent.py`)** | `trim_messages(..., strategy="last", start_on="human", allow_partial=False)` + `SystemMessage` estático separado do contexto | Evita `ToolMessage` órfã (HTTP 400 na API do LLM) e mantém o prefixo fixo no topo (estrutura pronta para Prompt Caching quando atingir 2.048 tokens no Gemini 2.5; hoje ~370 tokens). |
-| **Orçamento de Tempo & HTTP (`app/config.py`, `app/api.py`)** | `ChatRequest.texto` (`min_length=1, max_length=2000`), `LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` (total de tentativas), `asyncio.timeout(25)` no turno, `recursion_limit: 8`, `GraphRecursionError` retornando texto (`200`) e tratamento HTTP (`httpx2.TimeoutException` → `504`, `ModelAPIError`/DB/Pool → `503`, `ModelRateLimitError` → `429` + `Retry-After: 3`) | Recusa entradas gigantes com `422`, evita `500` em timeouts/5xx reais do Gemini e em loops de tool, e limita cada chamada abaixo do deadline do cliente (corte de 25 s ainda pendente de teste automatizado na Fase 2). |
-| **Pool & Container (`app/db.py`, `Dockerfile`)** | `prepare_threshold=None`, `check_connection`, `max_lifetime=300`, `USER appuser`, `CMD` em *exec form* (PID 1), `.env` no `.dockerignore` | Compatível com Supabase Transaction Pooler, recicla conexões ociosas, aplica menor privilégio e fecha o pool no `SIGTERM`. |
+| **Orçamento de Tempo & HTTP (`app/config.py`, `app/api.py`)** | `ChatRequest.texto` (`min_length=1, max_length=2000`), `LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` (total de tentativas), `TURN_TIMEOUT_S = 25` no turno, `recursion_limit: 8`, `GraphRecursionError` retornando texto (`200`), fallback para resposta vazia e tratamento HTTP (`httpx2.TimeoutException` → `504`, `ModelAPIError`/DB/Pool → `503`, `ModelRateLimitError` → `429` + `Retry-After: 3`) | Recusa entradas gigantes com `422`, evita `500` em timeouts/5xx reais do Gemini e em loops de tool, e corta o turno com `504` se estourar o teto. |
+| **Pool & Container (`app/db.py`, `Dockerfile`)** | `prepare_threshold=None`, `check_connection`, `max_lifetime=300`, `USER appuser`, `CMD` em *exec form* (PID 1), `tzdata`, `uv.lock`, `.env` no `.dockerignore` | Compatível com Supabase Transaction Pooler, recicla conexões ociosas e aplica menor privilégio. Build atualizado (`uv.lock` + `tzdata`) e `SIGTERM` em container real ainda não testados no Docker daemon. |
 
 ---
 
@@ -163,7 +163,7 @@ aws_deploy/
 │   └── 002_seed_exemplo.sql     # Massa fictícia (FoodCo) idempotente + setval para reprodução local
 ├── tests/
 │   ├── conftest.py              # Fixtures offline (servidor HTTP falso Gemini e TestClient)
-│   ├── test_api_offline.py      # 11 testes sem rede nem banco (401/422/429/503/504, opt-out, Anti-IDOR, /readyz, log JSON, migrate)
+│   ├── test_api_offline.py      # 15 testes sem rede nem banco (401/HMAC/422/429/503/504, timeout turno/embed, fallback vazio, opt-out, Anti-IDOR, /readyz, log JSON, migrate)
 │   └── test_db_integracao.py    # 5 testes em Postgres 17 descartável (fuso, concorrência, busca OR, /readyz, setval)
 ├── Dockerfile               # python:3.12-slim + tzdata + uv sync --frozen --no-dev + appuser + Uvicorn PID 1 (docker build pendente de teste)
 ├── .dockerignore            # Bloqueia .env, .venv e artefatos locais do build
@@ -218,12 +218,13 @@ docker run --rm --env-file .env -p 8000:8000 sales-agent-aws
 ```bash
 uv run pytest -v
 ```
-Executa os 16 testes (11 offline com servidor HTTP local imitando o Gemini + 5 contra um Postgres 17 descartável).
+Executa os 20 testes (15 offline com servidor HTTP local imitando o Gemini + 5 contra um Postgres 17 descartável).
 
 ### 5. Testar os 3 fluxos principais
 ```bash
-# Health check
+# Health e Readiness checks
 curl http://localhost:8000/healthz
+curl http://localhost:8000/readyz
 
 # 1. Catálogo exato (SQL em public.produtos)
 curl -X POST http://localhost:8000/chat \
@@ -273,12 +274,19 @@ sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -
 
 ---
 
+## ✅ O que está provado × O que ainda não foi testado
+
+| Situação | Itens |
+| :--- | :--- |
+| **Provado rodando (`uv run pytest -v` — 20 testes + CI verde)** | `401` Bearer e HMAC *fail-closed*, `422` tamanho do texto, `429`/`503`/`504`/`400→500` com cliente real do Gemini contra servidor local, corte de timeout total do turno (`TURN_TIMEOUT_S`), embedding lento caindo no fallback lexical (`EMBED_TIMEOUT_S`), `GraphRecursionError` → `200`, resposta vazia → fallback, opt-out sem chamar LLM, Anti-IDOR no schema da tool, `/healthz` vs `/readyz` (banco no ar e fora), log JSON estruturado no servidor (`StreamHandler` + `INFO`) sem PII, 20 propostas paralelas = 1, virada do dia em Brasília (`20:59`/`21:01`/`00:01 BRT`), link sem `parceiro_id`, busca lexical `OR` + fallback `outro` (`10/12`), `setval` no seed e `SUPABASE_ID` no `migrate.py`. |
+| **Não testado no CI (ou ainda pendente)** | Chamadas ao Gemini real, busca vetorial `pgvector`/HNSW com embeddings reais (testada apenas manualmente no Supabase), `docker build` com `uv.lock`/`tzdata`, `docker stop` / `SIGTERM` em container real, e payload aninhado real do webhook da Meta. |
+
+---
+
 ## 🗺️ Roadmap
 
-- [x] **Estágio 1 — Fundação & Deploy Inicial:** Event Loop assíncrono, `lifespan`, `Protocol`/`FakeLLM`, Docker não-root (Uvicorn PID 1 + `SIGTERM`) e deploy na AWS EC2.
-- [x] **Estágio 2 — Borda Segura & Resiliência:** autenticação `Bearer` e HMAC *fail-closed* com `hmac.compare_digest`, `LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` (total de tentativas), timeout total do turno (`25s`), `max_length=2000`, tratamento de `GraphRecursionError`, fallback para resposta vazia e semântica HTTP medida com cliente real (`429`/`503`/`504`).
-- [ ] **Estágio 3 — Dados, RAG Híbrido & Segurança de Tools (em andamento):** pool com `check_connection`/`max_lifetime=300`, SQL exato × RAG híbrido (GIN + HNSW + threshold + RRF + fallback lexical `OR` com `timeout(3)` e fallback `outro`), Anti-IDOR via `RunnableConfig`, `data_brasilia` na chave, `link` opaco sem `parceiro_id` e `ON CONFLICT` idempotente com snapshot `jsonb`. *Falta:* conta de conexões (`réplicas × POOL_MAX_SIZE` vs limite do banco) e teste de `docker build` com `uv.lock`/`tzdata`.
-- [x] **Orquestração & Memória (Estágio 5 — parcial):** grafo híbrido (`checar_guardrail` determinístico + `agente_vendas ⇄ ToolNode`), `trim_messages(start_on="human")` e separação entre prefixo fixo e contexto dinâmico (estrutura pronta para Prompt Caching quando atingir 2.048 tokens no Gemini 2.5).
-- [x] **Qualidade, Observabilidade & CI:** suíte `uv run pytest` (`16 passed`: 11 offline + 5 em Postgres 17 descartável), endpoint `/readyz` (checagem real do Postgres), logs JSON estruturados por turno (`versao_prompt`, `duracao_ms`, `chamadas_llm`, tokens, `tools_usadas` e `resultado` — sem telefone nem texto) e GitHub Actions CI verde.
-- [ ] **Evals (Próxima entrega):** suíte com 20+ conversas e resultado esperado medido por versão do prompt/agente.
-- [ ] **Estágio 4 — Mensageria Assíncrona & Escala:** webhook oficial do WhatsApp desacoplado (`mensagens_recebidas` + `ON CONFLICT`), debounce seguro (`WHERE id_mensagem = ANY(%s)`), lock distribuído (`TTL` + `owner_id` + Lua) e autoscaling por fila (KEDA).
+- [x] **Fase 1 — Borda, Erros Reais & Regras de Domínio:** autenticação `Bearer` e HMAC *fail-closed* com `hmac.compare_digest`, `LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` (total de tentativas), `TURN_TIMEOUT_S=25`, `EMBED_TIMEOUT_S=3`, `max_length=2000`, `GraphRecursionError` → texto (`200`), resposta vazia → fallback, semântica HTTP medida com cliente real (`429`/`503`/`504`), grafo híbrido (`checar_guardrail` + `agente_vendas ⇄ ToolNode` + `trim_messages`), Anti-IDOR via `RunnableConfig`, `data_brasilia` na chave, `link` opaco sem `parceiro_id` e `ON CONFLICT` idempotente com snapshot `jsonb`.
+- [x] **Fase 2 — Testes, Observabilidade & CI:** `uv run pytest` (`20 passed`: 15 offline + 5 em Postgres 17 descartável), `/readyz` independente de `/healthz`, log JSON por turno emitido no `uvicorn` (`versao_prompt`, `duracao_ms`, `chamadas_llm`, tokens, `tools_usadas`, `resultado` — sem telefone nem texto), busca lexical `OR` + fallback `outro` (`10/12`), `setval` no seed, `migrate.py` alinhado ao `SUPABASE_ID` e GitHub Actions CI verde.
+- [ ] **Pendências de empacotamento e capacidade:** validar `docker build` com `uv.lock` + `tzdata`, `docker stop --time 30`, conta de conexões (`réplicas × POOL_MAX_SIZE` contando deploy) e teste automatizado com `pgvector`.
+- [ ] **Fase 3 — Mensageria Assíncrona, Concorrência & Evals:** gravar em `mensagens_recebidas` antes do `200`, worker retomando pendentes por `id_mensagem`, trava por parceiro em 2+ containers (sem prender conexão do banco), reparo de histórico após queda em tool e suíte de Evals (20+ conversas medidas por versão).
+- [ ] **Fase 4 — Operação em Escala:** ADRs debatidos, custo/SLO medidos pelos logs reais e troca de modelo de embedding sem indisponibilidade.

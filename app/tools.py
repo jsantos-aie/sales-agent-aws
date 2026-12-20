@@ -6,6 +6,8 @@ from app.db import buscar_playbook_hibrido, criar_proposta, listar_produtos
 from psycopg_pool import AsyncConnectionPool
 from app.llm import Embedder
 
+EMBED_TIMEOUT_S = 3
+
 
 def _serializar(dados) -> str:
     return json.dumps(dados, ensure_ascii=False, default=str)
@@ -28,7 +30,7 @@ def criar_tools(pool: AsyncConnectionPool, embedder: Embedder):
         resistências do restaurante (preço, concorrente, tempo, desconto)
         """
         try:
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(EMBED_TIMEOUT_S):
                 vetor = await embedder.embed(consulta, task_type="RETRIEVAL_QUERY")
         except Exception:
             vetor = None
