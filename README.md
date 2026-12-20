@@ -25,10 +25,11 @@ Este projeto demonstra como tirar um agente conversacional de vendas de um prot�
 
 * **Runtime 100% Assíncrono & Lifecycle Limpo:** execução `async/await` ponta a ponta (`FastAPI`, `psycopg_pool` com `check_connection` e `max_lifetime=300`, `grafo.ainvoke` e `client.aio.models.embed_content`). O `lifespan` abre o pool e compila o grafo **1 única vez** no boot; no Docker em formato `exec` (`CMD ["uvicorn", ...]`), o Uvicorn roda como PID 1 e fecha o pool limpo no `finally` ao receber `SIGTERM`.
 * **Grafo Híbrido (Workflow Determinístico + ReAct):** o grafo começa no nó determinístico `checar_guardrail` (encerra conversas de parceiros com `optout_em` sem chamar o LLM) e só então roteia para `agente_vendas ⇄ ToolNode` com `trim_messages(..., strategy="last", start_on="human", allow_partial=False)` e separação entre `SYSTEM_PROMPT` estático e contexto dinâmico (estrutura preparada para Prompt Caching quando o prefixo atingir o mínimo do provedor — 2.048 tokens no Gemini 2.5).
-* **Roteamento de Dados (SQL Exato × RAG Híbrido no PostgreSQL):** preços, mensalidades, comissões e taxas saem de **SQL exato** (`consultar_catalogo` em `public.produtos`), enquanto objeções comerciais usam **busca híbrida** (`playbook_objecoes` em `public.playbook_objecoes`) combinando `tsvector`/GIN (pesos `A`/`B`) + `pgvector`/HNSW (distância de cosseno com threshold `<= 0.40`) fundidos por **RRF (`k=60`)**, com **fallback lexical automático** em erro ou travamento (`asyncio.timeout(3)` no embedding).
+* **Roteamento de Dados (SQL Exato × RAG Híbrido no PostgreSQL):** preços, mensalidades, comissões e taxas saem de **SQL exato** (`consultar_catalogo` em `public.produtos`), enquanto objeções comerciais usam **busca híbrida** (`playbook_objecoes` em `public.playbook_objecoes`) combinando `tsvector`/GIN (pesos `A`/`B`) + `pgvector`/HNSW (distância de cosseno com threshold `<= 0.40`) fundidos por **RRF (`k=60`)**, com **fallback lexical automático** em erro ou travamento (`asyncio.timeout(3)` no embedding) usando `OR` (`|`) + fallback para `tipo = 'outro'` (`10/12` frases medidas em Postgres descartável; regra de volta se falsos positivos > 20%).
 * **Anti-IDOR, Regras Puras & Idempotência Atômica:** `registrar_proposta(produto_codigo, config: RunnableConfig)` oculta `config` do schema JSON enviado ao LLM — o `parceiro_id` é sempre injetado pelo servidor. A elegibilidade é validada em funções puras (`validar_parceiro_para_proposta`, `montar_valores_produto`) e a escrita grava snapshot `valores jsonb` com `INSERT ... ON CONFLICT (chave_idempotencia) DO NOTHING RETURNING ...`, usando a data no fuso `America/Sao_Paulo` (`data_brasilia`) na chave e token opaco (`secrets.token_urlsafe(16)`) no `link` sem expor o `parceiro_id`.
 * **Borda Segura & Orçamento de Timeout:** autenticação `Bearer` (`POST /chat`) e assinatura HMAC `sha256` *fail-closed* (`POST /webhook/whatsapp`) comparadas em tempo constante (`hmac.compare_digest`), `ChatRequest.texto` limitado com `Field(min_length=1, max_length=2000)` (`422`), `LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` (total de tentativas na `google-genai`: `1` = sem repetição), `asyncio.timeout(25)` em volta de `grafo.ainvoke` (corte de 25 s entra na suíte automatizada da Fase 2), `recursion_limit: 8` na raiz do `config`, `GraphRecursionError` retornando resposta útil em texto (`200`), fallback para resposta vazia e tradução HTTP medida contra servidor local falso com o cliente real (`httpx2.TimeoutException` → `504`, `ModelAPIError`/5xx e banco/pool → `503`, `ModelRateLimitError` → `429` com `Retry-After: 3`, pedido inválido `400` do provedor → `500`).
 * **Inversão de Dependência & Desacoplamento (DIP):** contratos `Protocol` (`ModeloDeChat` e `Embedder`) com `FakeLLM` e `FakeEmbedder` (`EMBEDDER_PROVIDER` com fallback para `LLM_PROVIDER`) e `criar_grafo(pool, llm=None, embedder=None, checkpointer=None)` compatível com `MemorySaver()`.
+* **Observabilidade, Testes & CI:** rota `GET /readyz` independente de `/healthz`, log JSON estruturado por turno (`versao_prompt`, `duracao_ms`, `chamadas_llm`, `tokens_entrada`, `tokens_saida`, `tools_usadas`, `resultado` — sem telefone nem texto), suíte `uv run pytest` (`16 passed`: 11 offline com servidor HTTP local imitando o Gemini + 5 em Postgres 17 descartável) rodando automaticamente no GitHub Actions CI (`.github/workflows/ci.yml`).
 
 ---
 
@@ -140,11 +141,14 @@ sequenceDiagram
 | Método | Rota | Descrição | Retorno Esperado |
 | :--- | :--- | :--- | :--- |
 | `GET` | `/healthz` | Liveness check do processo HTTP | `{"ok": true}` |
+| `GET` | `/readyz` | Readiness check: executa `SELECT 1` no Postgres (`timeout(2)`); retorna `503` se o banco estiver fora | `{"ok": true}` ou `503` |
 | `POST` | `/chat` | Autentica `Bearer`, valida `texto` (`1..2000`), consulta parceiro, carrega memória e executa grafo híbrido (`422`/`429`/`503`/`504` tratados; `GraphRecursionError` retorna texto em `200`) | `{"resposta": "..."}` |
 | `POST` | `/webhook/whatsapp` | Valida assinatura HMAC `X-Hub-Signature-256` (*fail-closed*) e encaminha evento para `atender()` (`401` se inválida) | `{"resposta": "..."}` |
 
 ```text
 aws_deploy/
+├── .github/workflows/
+│   └── ci.yml               # CI: Postgres 17 + uv sync --frozen + uv run pytest
 ├── app/
 │   ├── __init__.py          # Marca app como pacote Python
 │   ├── config.py            # Variáveis de ambiente (.env / runtime), modelos, pool e timeouts
@@ -152,18 +156,22 @@ aws_deploy/
 │   ├── llm.py               # Contratos ModeloDeChat e Embedder (Protocol), adaptadores Gemini e Fakes
 │   ├── tools.py             # Factory criar_tools(pool, embedder): catálogo, objeções (fallback) e proposta (Anti-IDOR)
 │   ├── agent.py             # Grafo híbrido (checar_guardrail -> agente_vendas <-> ToolNode), trim_messages e prefixo fixo
-│   └── api.py               # lifespan, auth Bearer/HMAC, /healthz, /chat, /webhook/whatsapp e tradução HTTP
+│   └── api.py               # lifespan, auth Bearer/HMAC, /healthz, /readyz, log JSON por turno, /chat, /webhook/whatsapp e tradução HTTP
 ├── sql/
 │   ├── 000_schema_inicial.sql   # Tabelas base reproduzíveis (parceiros, produtos, propostas, playbook_objecoes, mensagens)
 │   ├── 001_rag_hibrido.sql      # Extensão vector, tsv gerado (pesos A/B), GIN, HNSW e índice parcial de debounce
-│   └── 002_seed_exemplo.sql     # Massa fictícia (FoodCo) idempotente para reprodução local
-├── Dockerfile               # python:3.12-slim + uv + cache de camadas + appuser + Uvicorn PID 1
+│   └── 002_seed_exemplo.sql     # Massa fictícia (FoodCo) idempotente + setval para reprodução local
+├── tests/
+│   ├── conftest.py              # Fixtures offline (servidor HTTP falso Gemini e TestClient)
+│   ├── test_api_offline.py      # 11 testes sem rede nem banco (401/422/429/503/504, opt-out, Anti-IDOR, /readyz, log JSON, migrate)
+│   └── test_db_integracao.py    # 5 testes em Postgres 17 descartável (fuso, concorrência, busca OR, /readyz, setval)
+├── Dockerfile               # python:3.12-slim + tzdata + uv sync --frozen --no-dev + appuser + Uvicorn PID 1 (docker build pendente de teste)
 ├── .dockerignore            # Bloqueia .env, .venv e artefatos locais do build
 ├── .env.example             # Contrato completo de variáveis de ambiente
-├── migrate.py               # Criação avulsa das tabelas do AsyncPostgresSaver (fora do boot)
+├── migrate.py               # Criação avulsa das tabelas do AsyncPostgresSaver (alinhado ao SUPABASE_ID)
 ├── indexar_playbook.py      # Script avulso de indexação de embeddings (RETRIEVAL_DOCUMENT) no playbook
-├── pyproject.toml           # Dependências explícitas de runtime
-├── uv.lock                  # Lockfile de dependências (usado localmente; fixação no Dockerfile entra na Fase 2)
+├── pyproject.toml           # Dependências explícitas de runtime e dev (pytest)
+├── uv.lock                  # Lockfile travado no CI e no Dockerfile
 └── README.md
 ```
 
@@ -206,7 +214,13 @@ docker build -t sales-agent-aws .
 docker run --rm --env-file .env -p 8000:8000 sales-agent-aws
 ```
 
-### 4. Testar os 3 fluxos principais
+### 4. Rodar os testes (sem tocar no Supabase)
+```bash
+uv run pytest -v
+```
+Executa os 16 testes (11 offline com servidor HTTP local imitando o Gemini + 5 contra um Postgres 17 descartável).
+
+### 5. Testar os 3 fluxos principais
 ```bash
 # Health check
 curl http://localhost:8000/healthz
@@ -263,7 +277,8 @@ sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -
 
 - [x] **Estágio 1 — Fundação & Deploy Inicial:** Event Loop assíncrono, `lifespan`, `Protocol`/`FakeLLM`, Docker não-root (Uvicorn PID 1 + `SIGTERM`) e deploy na AWS EC2.
 - [x] **Estágio 2 — Borda Segura & Resiliência:** autenticação `Bearer` e HMAC *fail-closed* com `hmac.compare_digest`, `LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` (total de tentativas), timeout total do turno (`25s`), `max_length=2000`, tratamento de `GraphRecursionError`, fallback para resposta vazia e semântica HTTP medida com cliente real (`429`/`503`/`504`).
-- [ ] **Estágio 3 — Dados, RAG Híbrido & Segurança de Tools (em andamento):** pool com `check_connection`/`max_lifetime=300`, SQL exato × RAG híbrido (GIN + HNSW + threshold + RRF + fallback lexical com `timeout(3)`), Anti-IDOR via `RunnableConfig`, `data_brasilia` na chave, `link` opaco sem `parceiro_id` e `ON CONFLICT` idempotente com snapshot `jsonb`. *Falta:* conta de conexões (`réplicas × POOL_MAX_SIZE` vs limite do banco), `uv.lock` e verificação de `tzdata` no container.
+- [ ] **Estágio 3 — Dados, RAG Híbrido & Segurança de Tools (em andamento):** pool com `check_connection`/`max_lifetime=300`, SQL exato × RAG híbrido (GIN + HNSW + threshold + RRF + fallback lexical `OR` com `timeout(3)` e fallback `outro`), Anti-IDOR via `RunnableConfig`, `data_brasilia` na chave, `link` opaco sem `parceiro_id` e `ON CONFLICT` idempotente com snapshot `jsonb`. *Falta:* conta de conexões (`réplicas × POOL_MAX_SIZE` vs limite do banco) e teste de `docker build` com `uv.lock`/`tzdata`.
 - [x] **Orquestração & Memória (Estágio 5 — parcial):** grafo híbrido (`checar_guardrail` determinístico + `agente_vendas ⇄ ToolNode`), `trim_messages(start_on="human")` e separação entre prefixo fixo e contexto dinâmico (estrutura pronta para Prompt Caching quando atingir 2.048 tokens no Gemini 2.5).
-- [ ] **Qualidade, Observabilidade & CI (Próxima entrega):** suíte `pytest` offline, endpoint `/readyz` (checagem real do Postgres), logs JSON estruturados (`thread_id`, latência e tokens), suíte de **Evals** com métricas medidas e pipeline GitHub Actions CI.
+- [x] **Qualidade, Observabilidade & CI:** suíte `uv run pytest` (`16 passed`: 11 offline + 5 em Postgres 17 descartável), endpoint `/readyz` (checagem real do Postgres), logs JSON estruturados por turno (`versao_prompt`, `duracao_ms`, `chamadas_llm`, tokens, `tools_usadas` e `resultado` — sem telefone nem texto) e GitHub Actions CI verde.
+- [ ] **Evals (Próxima entrega):** suíte com 20+ conversas e resultado esperado medido por versão do prompt/agente.
 - [ ] **Estágio 4 — Mensageria Assíncrona & Escala:** webhook oficial do WhatsApp desacoplado (`mensagens_recebidas` + `ON CONFLICT`), debounce seguro (`WHERE id_mensagem = ANY(%s)`), lock distribuído (`TTL` + `owner_id` + Lua) e autoscaling por fila (KEDA).
