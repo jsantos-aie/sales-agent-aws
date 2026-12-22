@@ -128,7 +128,7 @@ sequenceDiagram
 
 | Decisão | Por que foi escolhida | Trade-off assumido | Gatilho para evoluir |
 | :--- | :--- | :--- | :--- |
-| **Monólito Modular em Docker/EC2 + Postgres** | 1 time, deploy rápido, fronteiras limpas por módulo (`config/db/llm/tools/agent/api`) e baixo custo operacional | Sem escala independente por módulo nem mensageria assíncrona ainda. Se o processo cair no meio de um turno, commits já feitos no Postgres (`propostas`, `checkpoints`) sobrevivem, mas a conexão HTTP fecha, o retry em memória morre e o turno não é retomado | Introduzir fila (`mensagens_recebidas` / SQS) + worker (Fase 3) antes de prometer entrega garantida em queda ou alto volume |
+| **Monólito Modular em Docker/EC2 + Postgres** | 1 time, deploy rápido, fronteiras limpas por módulo (`config/db/llm/tools/agent/api`) e baixo custo operacional | Sem escala independente por módulo. O webhook já passa por fila + worker; no `/chat`, se o processo cair no meio de um turno, commits já feitos no Postgres (`propostas`, `checkpoints`) sobrevivem, mas a conexão HTTP fecha, o retry em memória morre e o turno não é retomado | Usar `mensagens_recebidas` para não responder duas vezes (o SQS FIFO só deduplica por 5 minutos) antes de prometer entrega garantida em queda ou alto volume |
 | **SQL exato para preços × RAG híbrido para objeções** | Preço e comissão têm tolerância zero a erro; objeções exigem captura de sinônimos e termos exatos | Exige manter dois caminhos de leitura distintos e re-indexar `embedding` ao trocar o modelo de embedding | Adicionar Reranker cross-encoder ou motor dedicado (OpenSearch) quando a base passar de dezenas de milhares de trechos ou p95 > 200 ms |
 | **`LLM_TIMEOUT_S=10`, `LLM_MAX_RETRIES=1` e `asyncio.timeout(25)`** | O Gemini 2.5 Flash rejeita deadlines `< 10s` com HTTP 400; na biblioteca `google-genai`, `max_retries` é o **total de tentativas** (`1` = 1 tentativa, sem repetição; `2` = 1 tentativa + 1 repetição) | Sem repetição automática quando `LLM_MAX_RETRIES=1`; com `2` e múltiplas tools, a soma `consultas × tentativas × timeout` passa de 30 s, exigindo o corte total de `25s` no turno | Adotar streaming (SSE) para chat web ou processamento assíncrono via fila + worker em WhatsApp de alto volume |
 | **`RunnableConfig` para `parceiro_id`** | Move autorização de "instrução no prompt" para contrato em código verificado no JSON Schema da tool | Exige resolver a identidade na borda (`api.py`) antes de invocar o grafo | Evoluir para defesa contra *indirect prompt injection* (separação plano de controle × plano de dados) quando o agente ler conteúdo externo não confiável |
@@ -143,7 +143,7 @@ sequenceDiagram
 | `GET` | `/healthz` | Liveness check do processo HTTP | `{"ok": true}` |
 | `GET` | `/readyz` | Readiness check: executa `SELECT 1` no Postgres (`timeout(2)`); retorna `503` se o banco estiver fora | `{"ok": true}` ou `503` |
 | `POST` | `/chat` | Autentica `Bearer`, valida `texto` (`1..2000`), consulta parceiro, carrega memória e executa grafo híbrido (`422`/`429`/`503`/`504` tratados; `GraphRecursionError` retorna texto em `200`) | `{"resposta": "..."}` |
-| `POST` | `/webhook/whatsapp` | Valida assinatura HMAC `X-Hub-Signature-256` (*fail-closed*) e encaminha evento para `atender()` (`401` se inválida) | `{"resposta": "..."}` |
+| `POST` | `/webhook/whatsapp` | Valida assinatura HMAC `X-Hub-Signature-256` (*fail-closed*), abre o evento da Meta e põe **todas** as mensagens na fila SQS FIFO; ignora `statuses` e `system` (`401` se a assinatura for inválida, `503` sem fila configurada) | `{"status": "na fila"}` |
 
 ```text
 aws_deploy/
@@ -156,6 +156,8 @@ aws_deploy/
 │   ├── llm.py               # Contratos ModeloDeChat e Embedder (Protocol), adaptadores Gemini e Fakes
 │   ├── tools.py             # Factory criar_tools(pool, embedder): catálogo, objeções (fallback) e proposta (Anti-IDOR)
 │   ├── agent.py             # Grafo híbrido (checar_guardrail -> agente_vendas <-> ToolNode), trim_messages e prefixo fixo
+│   ├── fila.py              # FilaSQS (enviar, receber, apagar, devolver) e criação das filas locais (entrada.fifo + DLQ)
+│   ├── worker.py            # Lê a fila, junta mensagens seguidas da mesma pessoa e chama atender()
 │   └── api.py               # lifespan, auth Bearer/HMAC, /healthz, /readyz, log JSON por turno, /chat, /webhook/whatsapp e tradução HTTP
 ├── sql/
 │   ├── 000_schema_inicial.sql   # Tabelas base reproduzíveis (parceiros, produtos, propostas, playbook_objecoes, mensagens)
@@ -164,11 +166,13 @@ aws_deploy/
 ├── tests/
 │   ├── conftest.py              # Fixtures offline (servidor HTTP falso Gemini e TestClient)
 │   ├── test_api_offline.py      # 15 testes sem rede nem banco (401/HMAC/422/429/503/504, timeout turno/embed, fallback vazio, opt-out, Anti-IDOR, /readyz, log JSON, migrate)
+│   ├── test_fila_worker.py      # 9 testes do webhook com fila e do worker (lote, statuses, sem telefone, agrupamento, erro isolado)
 │   └── test_db_integracao.py    # 5 testes em Postgres 17 descartável (fuso, concorrência, busca OR, /readyz, setval)
 ├── Dockerfile               # python:3.12-slim + tzdata + uv sync --frozen --no-dev + appuser + Uvicorn PID 1 (docker build pendente de teste)
 ├── .dockerignore            # Bloqueia .env, .venv e artefatos locais do build
 ├── .env.example             # Contrato completo de variáveis de ambiente
 ├── migrate.py               # Criação avulsa das tabelas do AsyncPostgresSaver (alinhado ao SUPABASE_ID)
+├── simular_mensagem.py      # Imita a Meta: assina e envia mensagens ao webhook local
 ├── indexar_playbook.py      # Script avulso de indexação de embeddings (RETRIEVAL_DOCUMENT) no playbook
 ├── pyproject.toml           # Dependências explícitas de runtime e dev (pytest)
 ├── uv.lock                  # Lockfile travado no CI e no Dockerfile
@@ -214,11 +218,23 @@ docker build -t sales-agent-aws .
 docker run --rm --env-file .env -p 8000:8000 sales-agent-aws
 ```
 
+#### Webhook com fila (local)
+O `/chat` funciona sem fila. Já o `/webhook/whatsapp` precisa da fila e do worker. Localmente, o ElasticMQ faz o papel do SQS:
+```bash
+docker run -d --name sqs-local -p 9324:9324 softwaremill/elasticmq-native
+# no .env: SQS_ENDPOINT_URL=http://localhost:9324
+
+uv run uvicorn app.api:app --port 8000            # terminal 1
+uv run python -m app.worker                       # terminal 2
+uv run python simular_mensagem.py "oi" "tá caro"  # terminal 3
+```
+A resposta aparece no terminal do worker: o envio pelo WhatsApp ainda não existe. Na AWS, use `SQS_QUEUE_URL` com uma fila já criada; o código não cria filas lá.
+
 ### 4. Rodar os testes (sem tocar no Supabase)
 ```bash
 uv run pytest -v
 ```
-Executa os 20 testes (15 offline com servidor HTTP local imitando o Gemini + 5 contra um Postgres 17 descartável).
+Executa os 29 testes (24 offline, com servidor HTTP local imitando o Gemini e fila falsa + 5 contra um Postgres 17 descartável).
 
 ### 5. Testar os 3 fluxos principais
 ```bash
@@ -278,8 +294,8 @@ sudo docker run -d --restart unless-stopped --name sales-agent --env-file .env -
 
 | Situação | Itens |
 | :--- | :--- |
-| **Provado rodando (`uv run pytest -v` — 20 testes + CI verde)** | `401` Bearer e HMAC *fail-closed*, `422` tamanho do texto, `429`/`503`/`504`/`400→500` com cliente real do Gemini contra servidor local, corte de timeout total do turno (`TURN_TIMEOUT_S`), embedding lento caindo no fallback lexical (`EMBED_TIMEOUT_S`), `GraphRecursionError` → `200`, resposta vazia → fallback, opt-out sem chamar LLM, Anti-IDOR no schema da tool, `/healthz` vs `/readyz` (banco no ar e fora), log JSON estruturado no servidor (`StreamHandler` + `INFO`) sem PII, 20 propostas paralelas = 1, virada do dia em Brasília (`20:59`/`21:01`/`00:01 BRT`), link sem `parceiro_id`, busca lexical `OR` + fallback `outro` (`10/12`), `setval` no seed e `SUPABASE_ID` no `migrate.py`. |
-| **Não testado no CI (ou ainda pendente)** | Chamadas ao Gemini real, busca vetorial `pgvector`/HNSW com embeddings reais (testada apenas manualmente no Supabase), `docker build` com `uv.lock`/`tzdata`, `docker stop` / `SIGTERM` em container real, e payload aninhado real do webhook da Meta. |
+| **Provado rodando (`uv run pytest -v` — 29 testes locais; os 20 anteriores também no CI)** | Webhook com fila e worker (várias mensagens por evento, sem telefone, agrupamento, erro isolado por pessoa), `401` Bearer e HMAC *fail-closed*, `422` tamanho do texto, `429`/`503`/`504`/`400→500` com cliente real do Gemini contra servidor local, corte de timeout total do turno (`TURN_TIMEOUT_S`), embedding lento caindo no fallback lexical (`EMBED_TIMEOUT_S`), `GraphRecursionError` → `200`, resposta vazia → fallback, opt-out sem chamar LLM, Anti-IDOR no schema da tool, `/healthz` vs `/readyz` (banco no ar e fora), log JSON estruturado no servidor (`StreamHandler` + `INFO`) sem PII, 20 propostas paralelas = 1, virada do dia em Brasília (`20:59`/`21:01`/`00:01 BRT`), link sem `parceiro_id`, busca lexical `OR` + fallback `outro` (`10/12`), `setval` no seed e `SUPABASE_ID` no `migrate.py`. |
+| **Não testado no CI (ou ainda pendente)** | Chamadas ao Gemini real, busca vetorial `pgvector`/HNSW com embeddings reais (testada apenas manualmente no Supabase), `docker build` com `uv.lock`/`tzdata`, `docker stop` / `SIGTERM` em container real, SQS real da AWS (a fila foi testada com ElasticMQ, fora do CI), envio da resposta pelo WhatsApp e evento real vindo da Meta. |
 
 ---
 

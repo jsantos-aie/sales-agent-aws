@@ -14,7 +14,13 @@ import app.tools as tools_mod
 from migrate import montar_url_migracao
 from app.llm import FakeEmbedder
 from app.tools import criar_tools
-from tests.conftest import PARCEIRO_OPTOUT, cliente_gemini_real
+from tests.conftest import (
+    PARCEIRO_OPTOUT,
+    FilaFalsa,
+    cliente_gemini_real,
+    evento_meta,
+    mensagem_texto,
+)
 
 HEADERS_VALIDOS = {"Authorization": "Bearer tok-teste"}
 
@@ -195,7 +201,8 @@ def test_log_json_por_turno_sem_pii(criar_cliente, caplog):
 
 def test_webhook_hmac_fail_closed_e_assinatura_valida(criar_cliente, monkeypatch):
     client = criar_cliente()
-    corpo = b'{"from": "5511900000001", "text": "oi"}'
+    api.app.state.fila = FilaFalsa()
+    corpo = json.dumps(evento_meta(mensagem_texto("wamid-1", "oi"))).encode()
 
     monkeypatch.setattr(api, "WHATSAPP_APP_SECRET", "")
     resp_sem_segredo = client.post(
@@ -220,7 +227,8 @@ def test_webhook_hmac_fail_closed_e_assinatura_valida(criar_cliente, monkeypatch
         headers={"Content-Type": "application/json", "X-Hub-Signature-256": assinatura},
     )
     assert resp_valida.status_code == 200
-    assert "resposta" in resp_valida.json()
+    assert resp_valida.json() == {"status": "na fila"}
+    assert len(api.app.state.fila.enviadas) == 1
 
 
 def test_resposta_vazia_retorna_fallback(criar_cliente):

@@ -31,3 +31,7 @@ LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "1"))
 
 WHATSAPP_APP_SECRET = os.getenv("WHATSAPP_APP_SECRET", "")
 CHAT_TOKEN = os.getenv("CHAT_TOKEN", "")
+
+AWS_REGION = os.getenv("AWS_REGION") or "us-east-1"
+SQS_ENDPOINT_URL = os.getenv("SQS_ENDPOINT_URL") or ""
+SQS_QUEUE_URL = os.getenv("SQS_QUEUE_URL") or ""

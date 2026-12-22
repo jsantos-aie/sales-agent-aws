@@ -19,6 +19,7 @@ from langgraph.errors import GraphRecursionError
 from app.agent import PROMPT_VERSION, criar_grafo, montar_contexto
 from app.config import CHAT_TOKEN, WHATSAPP_APP_SECRET
 from app.db import buscar_parceiro, create_pool
+from app.fila import criar_fila
 
 logger = logging.getLogger("sales_agent")
 if not logger.handlers:
@@ -36,6 +37,7 @@ async def lifespan(app: FastAPI):
     await pool.open()
     app.state.pool = pool
     app.state.grafo = criar_grafo(app.state.pool)
+    app.state.fila = criar_fila()
     try:
         yield
     finally:
@@ -63,13 +65,24 @@ async def receber(request: Request):
     ):
         raise HTTPException(401, "assinatura inválida")
 
+    fila = request.app.state.fila
+    if fila is None:
+        raise HTTPException(503, "fila não configurada")
+
     evento = await request.json()
 
-    resposta = await atender(
-        app.state.pool, app.state.grafo, evento["from"], evento["text"]
-    )
+    for entrada in evento["entry"]:
+        for mudanca in entrada["changes"]:
+            for mensagem in mudanca["value"].get("messages", []):
+                if mensagem["type"] == "system":
+                    continue
+                await fila.enviar(
+                    conversa=mensagem.get("from_user_id") or mensagem["from"],
+                    id_mensagem=mensagem["id"],
+                    mensagem=mensagem,
+                )
 
-    return {"resposta": resposta}
+    return {"status": "na fila"}
 
 
 @app.get("/healthz")

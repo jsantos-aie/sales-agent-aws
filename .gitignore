@@ -4,3 +4,7 @@ __pycache__
 *.pyc
 .ruff_cache
 AGENTS.md
+nina-agente-atendimento-main.zip
+*.zip
+.pytest_cache
+.github

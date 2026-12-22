@@ -141,3 +141,33 @@ def criar_cliente(monkeypatch):
         return TestClient(api.app, raise_server_exceptions=False)
 
     return montar
+
+
+class FilaFalsa:
+    def __init__(self):
+        self.enviadas = []
+        self.apagadas = []
+        self.devolvidas = []
+
+    async def enviar(self, conversa, id_mensagem, mensagem):
+        self.enviadas.append((conversa, id_mensagem))
+
+    async def apagar(self, item):
+        self.apagadas.append(item["MessageId"])
+
+    async def devolver(self, item, segundos):
+        self.devolvidas.append((item["MessageId"], segundos))
+
+
+def mensagem_texto(id_mensagem, texto, **campos):
+    return {
+        "from": "5511900000001",
+        "id": id_mensagem,
+        "type": "text",
+        "text": {"body": texto},
+        **campos,
+    }
+
+
+def evento_meta(*mensagens):
+    return {"entry": [{"changes": [{"value": {"messages": list(mensagens)}}]}]}
